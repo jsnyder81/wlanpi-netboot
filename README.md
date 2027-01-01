@@ -68,6 +68,8 @@ sudo reboot
 3. Start the installer on the Pi. The page shows the exact command for a Pi that still boots. For a blank card, put it in and power on.
 4. Watch the progress on the page.
 
+To install several Pis, tick them (or **Select all**) and press **Arm**. The page names every Pi that will be erased before you confirm. Then press **Start**. It restarts the Pis that were installed with [remote start](#remote-start) on, and shows the command to run on the others.
+
 The same things work from the command line:
 
 ```bash

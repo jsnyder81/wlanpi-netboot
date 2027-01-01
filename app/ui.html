@@ -43,14 +43,20 @@ input, select, textarea { font: inherit; color: var(--ink); background: var(--fi
 textarea { width: 100%; resize: vertical; line-height: 1.5; }
 .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 
-#pis { background: var(--sheet); border-top: 3px solid var(--mat); margin-top: 16px; }
-.pi { display: grid; grid-template-columns: 46px minmax(0, 1fr) auto; gap: 4px 18px; align-items: center; padding: 18px 20px; border-bottom: 1px solid var(--rule); }
+#pis { background: var(--sheet); }
+#bulk[hidden] + #pis { border-top: 3px solid var(--mat); margin-top: 16px; }
+#bulk { background: var(--sheet); border-top: 3px solid var(--mat); margin-top: 16px; padding: 12px 20px; border-bottom: 1px solid var(--rule); }
+#bulk label { display: flex; align-items: center; gap: 18px; min-height: 36px; margin-right: auto; }
+#bulk .ask { padding: 12px 0 4px; }
+#bulk ul { margin: 0 0 12px; padding-left: 20px; max-height: 240px; overflow: auto; }
+.tick { width: 20px; height: 20px; min-height: 0; margin: 0; accent-color: var(--mat); cursor: pointer; }
+.pi { display: grid; grid-template-columns: 20px 46px minmax(0, 1fr) auto; gap: 4px 18px; align-items: center; padding: 18px 20px; border-bottom: 1px solid var(--rule); }
 .pi.is-armed { background: var(--armed-wash); }
 .pi .who { font-size: 18px; font-weight: 600; overflow-wrap: anywhere; }
 .pi .acts { display: flex; gap: 4px; align-items: center; justify-content: flex-end; flex-wrap: wrap; }
-.pi .more { grid-column: 2 / -1; margin-top: 6px; }
+.pi .more { grid-column: 3 / -1; margin-top: 6px; }
 .empty { padding: 28px 20px; }
-@media (max-width: 620px) { main, header { padding-left: 16px; padding-right: 16px; } .pi { padding: 16px; } .pi .acts { grid-column: 2 / -1; justify-content: flex-start; } .pi .more { grid-column: 1 / -1; } }
+@media (max-width: 620px) { main, header { padding-left: 16px; padding-right: 16px; } .pi { padding: 16px; gap: 4px 12px; } #bulk { padding: 12px 16px; } .pi .acts { grid-column: 3 / -1; justify-content: flex-start; } .pi .more { grid-column: 1 / -1; } }
 
 /* The SD card: outline is the state, fill is how much is written. */
 .card { width: 46px; height: 60px; display: block; }
@@ -92,6 +98,7 @@ pre { font: 13px/1.5 var(--code); white-space: pre-wrap; overflow-wrap: anywhere
   <section>
     <h2>Pis</h2>
     <p class="soft">A Pi is only erased while it's armed. It disarms itself after a successful install.</p>
+    <div id="bulk" hidden></div>
     <div id="pis"></div>
     <h3>Add a Pi</h3>
     <p>Run this on the Pi. It adds itself to the list, with its hostname as its name. Nothing on the Pi changes.</p>
@@ -160,6 +167,8 @@ const el = (tag, props = {}, ...kids) => {
   return n;
 };
 let S = null, rel = null, relError = "", open = {}, draft = {}, dismissed = 0, noteTimer, lastPis = "", lastImages = "";
+// Several Pis at once: who is ticked, which question is open, and what went wrong.
+let picked = new Set(), bulk = { ask: "", busy: "", failed: [] };
 
 function note(text, failed) {
   $("note").textContent = text; $("note").className = failed ? "failed" : ""; $("note").hidden = false;
@@ -229,6 +238,62 @@ function sdCard(d) {
   return s;
 }
 
+const tick = (id, label, checked, change) => el("input", { type: "checkbox", className: "tick", id, ariaLabel: label, checked, disabled: !!bulk.busy, onchange: e => { change(e.target.checked); bulk.ask = ""; bulk.failed = []; draw(true); } });
+const called = p => p.name || p.serial, count = l => l.length === 1 ? called(l[0]) : l.length + " Pis";
+
+async function many(path, pis, busy, done, extra = {}) {
+  bulk = { ask: "", busy, failed: [] }; draw(true);
+  const names = Object.fromEntries(pis.map(p => [p.serial, called(p)]));
+  let r = [];
+  try { r = (await call(path, { serials: pis.map(p => p.serial), ...extra })).results; } catch {}
+  const good = r.filter(x => x.ok);
+  // The commands are the same for every Pi, so don't repeat them in each row.
+  if (path === "arm-many") for (const x of good) open[x.serial] = "closed";
+  bulk = { ask: "", busy: "", failed: r.filter(x => !x.ok).map(x => `${names[x.serial]}: ${x.error}`) };
+  if (good.length) note(`${done} ${good.length === 1 ? names[good[0].serial] : good.length + " Pis"}`);
+  draw(true);
+}
+
+function drawBulk() {
+  for (const s of picked) if (!S.pis.some(p => p.serial === s)) picked.delete(s);
+  const box = $("bulk"), on = S.pis.filter(p => picked.has(p.serial));
+  box.hidden = !S.pis.length;
+  const all = tick("pickall", "Select all Pis", on.length > 0 && on.length === S.pis.length, yes => picked = new Set(yes ? S.pis.map(p => p.serial) : []));
+  all.indeterminate = on.length > 0 && on.length < S.pis.length;
+  const idle = on.filter(p => !p.armed), armed = on.filter(p => p.armed), waiting = armed.filter(p => p.state !== "writing");
+  const ready = waiting.filter(p => p.remote), manual = waiting.filter(p => !p.remote);
+  const ask = m => () => { bulk.ask = bulk.ask === m ? "" : m; draw(true); };
+  const names = l => el("ul", {}, ...l.map(p => el("li", {}, called(p), p.name ? el("span", { className: "soft" }, ` (${p.serial})`) : null)));
+  const row = el("div", { className: "row" }, el("label", {}, all, on.length ? `${on.length} of ${S.pis.length} selected` : "Select all"));
+  if (bulk.busy) row.append(el("span", { role: "status" }, bulk.busy));
+  else {
+    if (armed.length) row.append(el("button", { type: "button", onclick: () => {
+      const w = armed.filter(p => p.state === "writing");
+      if (!w.length || confirm(`Being written now: ${w.map(called).join(", ")}. Disarming doesn't stop that. Disarm anyway?`)) many("disarm-many", armed, "Disarming", "Disarmed");
+    } }, `Disarm ${count(armed)}`));
+    if (waiting.length) row.append(el("button", { type: "button", ariaExpanded: bulk.ask === "start", onclick: ask("start") }, `Start ${count(waiting)}`));
+    if (idle.length) row.append(el("button", { type: "button", className: "main", disabled: !S.images.length, ariaExpanded: bulk.ask === "arm", onclick: ask("arm") }, `Arm ${count(idle)}`));
+  }
+  const more = el("div", { className: "ask" });
+  if (bulk.ask === "arm" && idle.length && !bulk.busy) {
+    const pick = el("select", { ariaLabel: "Image for the selected Pis" }, ...S.images.map(i => el("option", { value: i.name, selected: i.default }, i.name)));
+    if (S.images.some(i => i.name === draft.bulkimg)) pick.value = draft.bulkimg;
+    pick.onchange = () => draft.bulkimg = pick.value;
+    more.append(el("p", {}, "This erases the SD card in each of these the next time it netboots, then installs the image you choose:"), names(idle),
+      el("div", { className: "row" }, pick,
+        el("button", { type: "button", className: "erase", onclick: () => many("arm-many", idle, `Arming ${count(idle)}`, "Armed", { image: pick.value }) }, `Arm ${count(idle)}`),
+        el("button", { type: "button", className: "quiet", onclick: ask("") }, "Cancel")));
+  }
+  if (bulk.ask === "start" && waiting.length && !bulk.busy) {
+    if (ready.length) more.append(el("p", {}, "This server can restart these into the installer now. Their SD cards will be erased:"), names(ready),
+      el("div", { className: "row", style: "margin-bottom:16px" }, el("button", { type: "button", className: "erase", onclick: () => many("start-many", ready, `Starting ${count(ready)}`, "Restarting") }, `Start install on ${count(ready)}`),
+        el("button", { type: "button", className: "quiet", onclick: ask("") }, "Cancel")));
+    if (manual.length) more.append(el("p", {}, "These weren't installed with remote start on, so this server can't restart them. Run this on each one:"), names(manual), command(`curl -s http://${S.server}/go | sudo sh`));
+  }
+  if (bulk.failed.length) more.append(el("div", { role: "alert" }, el("p", { className: "bad" }, "These didn't work:"), el("ul", {}, ...bulk.failed.map(t => el("li", {}, t)))));
+  box.replaceChildren(row, ...(more.childNodes.length ? [more] : []));
+}
+
 function piRow(p) {
   const d = describe(p), who = p.name || p.serial, mode = open[p.serial];
   const set = m => { open[p.serial] = m; draw(true); };
@@ -275,7 +340,7 @@ function piRow(p) {
   const sub = [el("code", {}, p.serial)];
   if (p.ip) sub.push(" at " + p.ip);
   if (p.seen) sub.push(", last heard from " + ago(p.seen));
-  return el("div", { className: "pi" + (p.armed ? " is-armed" : "") }, sdCard(d),
+  return el("div", { className: "pi" + (p.armed ? " is-armed" : "") }, tick("pick" + p.serial, "Select " + who, picked.has(p.serial), yes => yes ? picked.add(p.serial) : picked.delete(p.serial)), sdCard(d),
     el("div", {}, el("div", { className: "who" }, who), el("div", { className: d.bad ? "bad" : "" }, d.text), el("div", { className: "soft" }, ...sub)),
     acts, more.childNodes.length ? more : null);
 }
@@ -312,10 +377,14 @@ function draw(force) {
   $("dhcp").hidden = !S.dhcp.problem; $("dhcp").textContent = S.dhcp.problem;
   $("space").textContent = `${size(S.free)} free on the server.`;
   // Redraw only when something changed, and never under someone's typing.
-  const pis = JSON.stringify([S.pis, S.images.map(i => i.name), Math.floor(Date.now() / 6e4)]), typing = $("pis").contains(document.activeElement) && /INPUT|SELECT/.test(document.activeElement.tagName);
+  const pis = JSON.stringify([S.pis, S.images.map(i => i.name), Math.floor(Date.now() / 6e4)]), at = document.activeElement,
+    typing = ($("pis").contains(at) || $("bulk").contains(at)) && /INPUT|SELECT/.test(at.tagName) && at.type !== "checkbox";
   if (force || (pis !== lastPis && !typing)) {
     lastPis = pis;
+    const focused = at.className === "tick" && at.id;
+    drawBulk();
     $("pis").replaceChildren(...(S.pis.length ? S.pis.map(piRow) : [el("div", { className: "empty" }, el("p", {}, "No Pis yet. Any Pi that netboots shows up here, or you can add one below."))]));
+    if (focused) $(focused)?.focus();
   }
   const im = JSON.stringify([S.images, S.drop, S.task.running, rel, relError, open.allreleases]);
   if (im !== lastImages) { lastImages = im; drawImages(); }

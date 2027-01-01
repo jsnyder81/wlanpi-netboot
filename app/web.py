@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
@@ -24,6 +25,7 @@ HERE = Path(__file__).parent
 UPLOADS = nb.DATA / "uploads"
 NAMES = nb.DATA / "names.json"
 LOCK = threading.Lock()
+ARMING = threading.Lock()
 TASK = {"id": 0, "title": "", "running": False, "ok": True, "lines": []}
 RELEASES = {"time": 0, "list": []}
 
@@ -176,6 +178,59 @@ def known_image(body):
     return n
 
 
+def need_serials(body):
+    """Several Pis at once. Only ones in the list, so a stale page or a typo can't reach others."""
+    v = body.get("serials")
+    if not isinstance(v, list) or not v or not all(isinstance(s, str) and nb.SERIAL.fullmatch(s) for s in v):
+        raise Problem("Bad serials")
+    pis = {p["serial"]: p for p in state()["pis"]}
+    if unknown := [s for s in v if s not in pis]:
+        raise Problem(f"Not in the list: {', '.join(unknown)}. Nothing was changed")
+    return [pis[s] for s in dict.fromkeys(v)]
+
+
+def each(pis, work, at_once=1):
+    """Run work(serial) for every Pi. One failure doesn't stop the others."""
+
+    def one(p):
+        try:
+            work(p["serial"])
+            return {"serial": p["serial"], "ok": True, "error": ""}
+        except (Problem, OSError, subprocess.SubprocessError) as e:
+            return {"serial": p["serial"], "ok": False, "error": str(e)}
+
+    with ThreadPoolExecutor(at_once) as pool:
+        return list(pool.map(one, pis))
+
+
+def arm_one(s, image):
+    name = nb.read_json(NAMES, {}).get(s)
+    run("arm", s, "--image", image, *(["--name", name] if name else []))
+
+
+def arm_many(b):
+    image = known_image(b)
+    with ARMING:
+        pis = need_serials(b)
+        # Arming again replaces the job, which would cut off an install under way.
+        if armed := [p["name"] or p["serial"] for p in pis if p.get("armed")]:
+            raise Problem(f"Already armed: {', '.join(armed)}. Nothing was changed")
+        return each(pis, lambda s: arm_one(s, image))
+
+
+def start_many(b):
+    pis = need_serials(b)
+    writing = {p["serial"] for p in pis if p.get("armed") and p.get("state") == "writing"}
+
+    def work(s):
+        if s in writing:
+            raise Problem(f"{s} is already being installed")
+        run("start", s)
+
+    # A Pi that's off takes 8 seconds to give up on, so don't wait for them in turn.
+    return each(pis, work, at_once=16)
+
+
 def write_custom(name, text):
     f = nb.CUSTOM / name
     if text.strip():
@@ -185,6 +240,7 @@ def write_custom(name, text):
 
 
 def action(what, b):
+    """Do what the page asked. Actions on several Pis return a result for each."""
     if what == "add":
         tag = need(b, "tag", nb.NAME)
         start_task(f"Adding {tag}", "add", tag)
@@ -200,9 +256,13 @@ def action(what, b):
     elif what == "remove":
         run("remove", known_image(b))
     elif what == "arm":
-        s = need(b, "serial", nb.SERIAL)
-        name = nb.read_json(NAMES, {}).get(s)
-        run("arm", s, "--image", known_image(b), *(["--name", name] if name else []))
+        arm_one(need(b, "serial", nb.SERIAL), known_image(b))
+    elif what == "arm-many":
+        return arm_many(b)
+    elif what == "start-many":
+        return start_many(b)
+    elif what == "disarm-many":
+        return each(need_serials(b), lambda s: run("disarm", s))
     elif what == "disarm":
         run("disarm", need(b, "serial", nb.SERIAL))
     elif what == "name":
@@ -243,6 +303,7 @@ def action(what, b):
             raise Problem(str(e)) from None
     else:
         raise Problem("Unknown action")
+    return None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -339,8 +400,8 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n) or b"{}")
             if not isinstance(body, dict):
                 raise Problem("Bad request")
-            action(self.path.removeprefix("/api/"), body)
-            self.reply(200, state())
+            results = action(self.path.removeprefix("/api/"), body)
+            self.reply(200, {**state(), "results": results})
         except (Problem, ValueError, subprocess.SubprocessError) as e:
             self.reply(400, {"error": str(e)})
 
