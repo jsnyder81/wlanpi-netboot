@@ -103,7 +103,9 @@ def test_remote_start_key_is_limited_to_one_command():
     assert "customize.sh" not in tar_contents()
 
 
-@pytest.mark.parametrize("script", [server.GO, server.BLANK, (server.SRC / "init").read_text(), (server.SRC / "udhcpc.sh").read_text()])
+@pytest.mark.parametrize(
+    "script", [server.GO, server.BLANK, server.UPGRADE, (server.SRC / "init").read_text(), (server.SRC / "udhcpc.sh").read_text()]
+)
 def test_shell_scripts_parse(script):
     subprocess.run(["sh", "-n"], input=script, text=True, check=True, timeout=10)
 
@@ -124,3 +126,80 @@ def test_a_pi_can_add_itself_with_its_hostname(image, serve):
     assert server.read_json(server.SEEN / f"{PI}.json")["host"] == "wlanpi-abc"
     server.arm([PI], None, None)
     assert server.read_json(server.JOBS / f"{PI}.json")["label"] == "wlanpi-abc"
+
+
+def allow_upgrades(url):
+    server.set_remote_upgrade(True)
+    server.saw(PI, "192.0.2.50")
+    assert fetch(f"{url}/upgrade-ready/{PI}")[0] == 200
+
+
+def test_upgrade_key_is_separate_and_limited_to_one_command(serve):
+    url = serve(server.Handler)
+    assert fetch(f"{url}/allow-upgrade")[0] == 404
+    server.set_remote_upgrade(True)
+    script = tar_contents()["customize.sh"]
+    assert 'command="/usr/local/sbin/netboot-upgrade",restrict ssh-ed25519 ' in script
+    assert "netboot-now" not in script and "PRIVATE" not in script
+    allow = fetch(f"{url}/allow-upgrade")[1].decode()
+    assert "PRIVATE" not in allow and "\0" not in allow
+    subprocess.run(["sh", "-n"], input=allow, text=True, check=True, timeout=10)
+
+
+def test_upgrade_needs_permission_and_a_disarmed_pi(image, serve, monkeypatch):
+    monkeypatch.setattr(server, "ssh", lambda *a: ("192.0.2.50", "upgrade started"))
+    with pytest.raises(SystemExit, match="allow-upgrade"):
+        server.upgrade(PI)
+    allow_upgrades(serve(server.Handler))
+    server.arm([PI], None, None)
+    with pytest.raises(SystemExit, match="armed"):
+        server.upgrade(PI)
+    server.disarm(PI)
+    server.upgrade(PI)
+    with pytest.raises(SystemExit, match="already upgrading"):
+        server.upgrade(PI)
+    monkeypatch.setattr(server, "UPGRADE_LIMIT", -1)
+    assert server.upgrade_state(PI)["state"] == "error"
+
+
+def test_upgrade_result_counts_only_for_the_right_upgrade(serve, monkeypatch):
+    url = serve(server.Handler)
+    sent = []
+    monkeypatch.setattr(server, "ssh", lambda key, s, token: sent.append(token) or ("192.0.2.50", "upgrade started"))
+    allow_upgrades(url)
+    server.upgrade(PI)
+    assert fetch(f"{url}/upgrade/{PI}", b"wrong 0\n")[0] == 409
+    assert fetch(f"{url}/upgrade/{PI}", f"{sent[0]} 0\nSetting up wlanpi-common (1.1.68) ...\n".encode())[0] == 200
+    u = server.upgrade_state(PI)
+    assert (u["state"], u["detail"], u["ready"]) == ("done", "1 package upgraded", True)
+    assert fetch(f"{url}/upgrade/{PI}", f"{sent[0]} 0\n".encode())[0] == 409
+
+
+def test_a_pi_that_cannot_be_reached_is_not_left_upgrading(serve, monkeypatch):
+    monkeypatch.setattr(server, "ssh", lambda *a: ("192.0.2.50", "Connection refused"))
+    allow_upgrades(serve(server.Handler))
+    with pytest.raises(SystemExit, match="Connection refused"):
+        server.upgrade(PI)
+    assert server.upgrade_state(PI)["state"] == "error"
+
+
+@pytest.mark.parametrize(
+    "code, log, want",
+    [
+        ("0", "All WLAN Pi packages are up-to-date\n", ("done", "already up to date")),
+        ("1", "Error: Failed to check for available updates\n", ("error", "Failed to check for available updates")),
+        ("0", "Setting up a\nE: Sub-process dpkg returned an error code (1)\n", ("error", "Sub-process dpkg returned an error code (1)")),
+        ("127", "", ("error", "wlanpi-update stopped with exit code 127")),
+    ],
+)
+def test_upgrade_result_comes_from_the_output(code, log, want):
+    assert server.upgrade_result(code, log) == want
+
+
+def test_a_reinstall_resets_upgrade_permission(image, serve):
+    url = serve(server.Handler)
+    allow_upgrades(url)
+    server.set_remote_upgrade(False)
+    server.arm([PI], None, None)
+    assert fetch(f"{url}/custom/{PI}")[0] == 200
+    assert not server.upgrade_state(PI)["ready"]

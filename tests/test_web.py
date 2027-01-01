@@ -84,3 +84,13 @@ def test_a_name_you_set_wins_over_the_hostname(url, image):
     assert web.state()["pis"][0]["name"] == "wlanpi-abc"
     send(url + "/api/name", PAGE, {"serial": PI, "name": "bench-1"})
     assert web.state()["pis"][0]["name"] == "bench-1"
+
+
+def test_upgrade_from_the_page_needs_permission_on_the_pi(url):
+    server.saw(PI, "192.0.2.50")
+    assert web.state()["pis"][0]["upgrade"]["ready"] is False
+    status, body = send(url + "/api/upgrade", PAGE, {"serial": PI})
+    assert status == 400 and b"allow-upgrade" in body
+    assert send(url + "/api/remote-upgrade", PAGE, {"on": True})[0] == 200
+    assert web.state()["custom"]["upgrade"]
+    assert "MCP_ALLOW_WRITE" in tool(url, "upgrade_pi", serial=PI)["error"]
