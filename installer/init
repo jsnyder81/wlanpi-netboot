@@ -1,0 +1,186 @@
+#!/bin/busybox sh
+# WLAN Pi netboot installer. Runs from RAM.
+# Writes only to an SD card, and only when the server says this serial is armed.
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs dev /dev 2>/dev/null
+set -o pipefail
+
+log() {
+    echo "[installer] $*" > /dev/console
+    [ -c /dev/tty1 ] && echo "[installer] $*" > /dev/tty1 2>/dev/null
+}
+arg() { tr ' ' '\n' < /proc/cmdline | sed -n "s/^$1=//p" | tail -n 1; }
+
+SERVER=$(arg nb_server)
+SERIAL=$(arg nb_serial)     # test override; real boards use the device tree
+[ -n "$SERIAL" ] || SERIAL=$(tr -d '\0' < /proc/device-tree/serial-number 2>/dev/null | tail -c 8)
+JOB=
+
+status() {  # state, detail
+    wget -q -T 10 -O /dev/null --post-data "job=$JOB&state=$1&detail=$2" "http://$SERVER/status/$SERIAL" 2>/dev/null
+}
+
+net_up() {
+    for path in /sys/class/net/eth* /sys/class/net/en*; do
+        [ -e "$path" ] || continue
+        dev=${path##*/}
+        ip link set "$dev" up
+        udhcpc -i "$dev" -n -q -t 5 -T 3 -s /udhcpc.sh > /dev/null 2>&1 || continue
+        wget -q -T 5 -O /dev/null "http://$SERVER/health" 2>/dev/null && return 0
+        ip addr flush dev "$dev"
+    done
+    return 1
+}
+
+find_sd() {
+    d=$(arg nb_disk)        # test override
+    if [ -n "$d" ]; then echo "$d"; return; fi
+    for b in /sys/block/mmcblk*; do
+        [ "$(cat "$b/device/type" 2>/dev/null)" = SD ] && echo "/dev/${b##*/}" && return
+    done
+}
+
+progress() {
+    while sleep 15; do
+        w=$(awk '{print $7}' "/sys/block/${DISK##*/}/stat")
+        pct=$(awk -v w="$w" -v s="$START" -v r="$RAW_SIZE" 'BEGIN{p=(w-s)*51200/r; if(p>99)p=99; printf "%d", p}')
+        log "writing: $pct%"
+        status writing "$pct%25"
+    done
+}
+
+install_image() {
+    log "erasing the start of $DISK"
+    dd if=/dev/zero of="$DISK" bs=1M count=4 conv=fsync 2>/dev/null || { ERR=erase-failed; return 1; }
+    START=$(awk '{print $7}' "/sys/block/${DISK##*/}/stat")
+    rm -f /tmp/hash.fifo /tmp/head /tmp/sum
+    mkfifo /tmp/hash.fifo
+    sha256sum < /tmp/hash.fifo > /tmp/sum &
+    HASH_PID=$!
+    progress &
+    PROG_PID=$!
+    # The first 4 MiB (partition table) is held back in RAM until the whole
+    # image has been checked. A failed install therefore leaves a card that
+    # doesn't boot, so the Pi netboots again instead of running a partial OS.
+    wget -q -T 30 -O - "http://$SERVER/images/$IMAGE" | tee /tmp/hash.fifo | gunzip -c | {
+        dd of=/tmp/head bs=1M count=4 iflag=fullblock 2>/dev/null &&
+        dd of="$DISK" bs=1M seek=4 iflag=fullblock conv=fsync 2>/dev/null
+    }
+    rc=$?
+    kill $PROG_PID 2>/dev/null
+    wait $HASH_PID
+    [ $rc = 0 ] || { ERR=write-failed; return 1; }
+    [ "$(cut -d' ' -f1 /tmp/sum)" = "$SHA256" ] || { ERR=checksum-mismatch; return 1; }
+    log "image verified"
+    customize || { cleanup; return 1; }
+    log "writing the partition table"
+    dd if=/tmp/head of="$DISK" bs=1M conv=fsync 2>/dev/null || { ERR=write-failed; return 1; }
+    sync
+}
+
+part_start() {  # partition number -> byte offset, read from the held-back MBR
+    od -An -tu4 -j $((438 + 16 * $1)) -N 4 /tmp/head | awk '{printf "%.0f", $1 * 512}'
+}
+
+cleanup() {
+    for m in /mnt/proc /mnt/sys /mnt/dev /mnt/boot/firmware /mnt; do
+        grep -q " $m " /proc/mounts && umount "$m"
+    done
+    losetup -d /dev/loop1 2>/dev/null
+    losetup -d /dev/loop0 2>/dev/null
+    ! grep -q " /mnt " /proc/mounts
+}
+
+# Changes the new system while the card still has no partition table, so a
+# failure here can't leave a bootable but half-customized card.
+customize() {
+    mkdir -p /mnt /tmp/custom
+    rm -rf /tmp/custom/*
+    losetup -o "$(part_start 2)" /dev/loop0 "$DISK" && mount -t ext4 /dev/loop0 /mnt || { ERR=mount-root; return 1; }
+    losetup -o "$(part_start 1)" /dev/loop1 "$DISK" && mount -t vfat /dev/loop1 /mnt/boot/firmware || { ERR=mount-boot; return 1; }
+
+    wget -q -T 30 -O /tmp/custom.tar "http://$SERVER/custom/$SERIAL" || { ERR=custom-download; return 1; }
+    tar xf /tmp/custom.tar -C /tmp/custom || { ERR=custom-unpack; return 1; }
+
+    if [ -d /tmp/custom/rootfs ]; then
+        log "adding custom files"
+        # Folders that already exist keep their owner and mode.
+        ( cd /tmp/custom/rootfs &&
+            find . -type d | while read -r d; do [ -d "/mnt/$d" ] || mkdir "/mnt/$d" || exit 1; done &&
+            find . ! -type d | while read -r f; do cp -a "$f" "/mnt/$f" || exit 1; done
+        ) || { ERR=custom-files; return 1; }
+    fi
+    if [ -s /tmp/custom/authorized_keys ]; then
+        log "adding SSH keys"
+        entry=$(grep '^wlanpi:' /mnt/etc/passwd) || { ERR=no-wlanpi-user; return 1; }
+        ids=$(echo "$entry" | cut -d: -f3,4)
+        home=/mnt$(echo "$entry" | cut -d: -f6)
+        mkdir -p "$home/.ssh" && cat /tmp/custom/authorized_keys >> "$home/.ssh/authorized_keys" &&
+            chmod 700 "$home/.ssh" && chmod 600 "$home/.ssh/authorized_keys" &&
+            chown -R "$ids" "$home/.ssh" || { ERR=ssh-keys; return 1; }
+    fi
+    if [ -f /tmp/custom/customize.sh ]; then
+        log "running customize.sh"
+        cp /tmp/custom/customize.sh /mnt/.customize.sh
+        mount -t proc proc /mnt/proc; mount -t sysfs sysfs /mnt/sys; mount -o bind /dev /mnt/dev
+        PATH=/usr/sbin:/usr/bin:/sbin:/bin SERIAL="$SERIAL" LABEL="$LABEL" IMAGE="$IMAGE" \
+            chroot /mnt /bin/bash -e /.customize.sh > /tmp/customize.log 2>&1 < /dev/null
+        rc=$?
+        rm -f /mnt/.customize.sh
+        wget -q -T 10 -O /dev/null --post-file /tmp/customize.log "http://$SERVER/log/$SERIAL" 2>/dev/null
+        [ $rc = 0 ] || { ERR="customize.sh-exit-$rc"; return 1; }
+    fi
+
+    # Read by wlanpi-first-boot-check in wlanpi-common 1.1.67 and later.
+    printf 'REPORT_URL=http://%s/report/%s\nREQUEST_ID=%s\nLABEL=%s\n' \
+        "$SERVER" "$SERIAL" "$JOB" "$LABEL" > /mnt/boot/firmware/wlanpi-lab-report.conf || { ERR=boot-write; return 1; }
+    sync
+    cleanup || { ERR=unmount; return 1; }
+}
+
+log "WLAN Pi installer, serial $SERIAL, server $SERVER"
+until net_up; do log "no network path to $SERVER, retrying"; sleep 5; done
+log "network up"
+
+TRIES=0
+while :; do
+    JOB=; IMAGE=; SHA256=; RAW_SIZE=; LABEL=
+    if ! wget -q -T 10 -O /tmp/job "http://$SERVER/job/$SERIAL" 2>/dev/null; then
+        log "serial $SERIAL is not armed; nothing will be written. Checking again in 15s"
+        TRIES=0; sleep 15; continue
+    fi
+    while IFS='=' read -r k v; do
+        case "$k" in JOB) JOB=$v ;; IMAGE) IMAGE=$v ;; SHA256) SHA256=$v ;; RAW_SIZE) RAW_SIZE=$v ;; LABEL) LABEL=$v ;; TIME) date -s "@$v" > /dev/null ;; esac
+    done < /tmp/job
+    if [ -z "$JOB" ] || [ -z "$IMAGE" ] || [ ${#SHA256} != 64 ] || [ -z "$RAW_SIZE" ]; then
+        log "bad job from server"; sleep 15; continue
+    fi
+    DISK=$(find_sd)
+    if [ -z "$DISK" ] || [ ! -b "$DISK" ]; then
+        log "no SD card found"; status error no-sd-card; sleep 15; continue
+    fi
+    SIZE=$(blockdev --getsize64 "$DISK")
+    if [ "$SIZE" -lt "$RAW_SIZE" ]; then
+        log "SD card is too small"; status error sd-card-too-small; sleep 15; continue
+    fi
+    if [ $TRIES -ge 3 ]; then
+        log "failed 3 times ($ERR). Disarm and arm again to retry"; sleep 30; continue
+    fi
+    TRIES=$((TRIES + 1))
+    log "installing $IMAGE to $DISK (attempt $TRIES)"
+    status writing "0%25"
+    if install_image; then
+        n=0
+        until status done ok || [ $n -ge 10 ]; do n=$((n + 1)); sleep 3; done
+        log "done, rebooting"
+        sleep 2
+        reboot -f
+        sleep 60
+    fi
+    log "install failed: $ERR"
+    status error "$ERR"
+    sleep 10
+done

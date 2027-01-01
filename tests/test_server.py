@@ -1,0 +1,126 @@
+import io
+import subprocess
+import tarfile
+import urllib.error
+import urllib.request
+
+import pytest
+import server
+
+PI = "1a2b3c4d"
+KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOIhBjdnwyVG1saeoJmUARfLtiabcdefghijklmnopq me@laptop"
+
+
+def fetch(url, data=None):
+    try:
+        with urllib.request.urlopen(url, data=data, timeout=10) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def tar_contents():
+    with tarfile.open(fileobj=io.BytesIO(server.custom_tar())) as t:
+        return {m.name: t.extractfile(m).read().decode() for m in t if m.isfile()}
+
+
+def test_import_builds_the_installer(image):
+    made = {p.name for p in (server.TFTP / "installer").iterdir()}
+    assert {"config.txt", "cmdline.txt", "installer.img", "kernel8.img", "kernel_2712.img", "start4.elf", "overlays"} <= made
+    assert "nb_server=192.0.2.10:8069" in (server.TFTP / "installer" / "cmdline.txt").read_text()
+    assert server.default_image() == "test"
+
+
+def test_installer_is_rebuilt_when_the_address_changes(image, monkeypatch):
+    monkeypatch.setattr(server, "SERVER", "192.0.2.99")
+    server.ensure_installer(image)
+    assert "nb_server=192.0.2.99:8069" in (server.TFTP / "installer" / "cmdline.txt").read_text()
+
+
+def test_damaged_and_foreign_files_are_refused(image_file):
+    (server.DROP / "cut.img.gz").write_bytes(image_file.read_bytes()[:5000])
+    (server.DROP / "other.img").write_bytes(bytes(4096))
+    for name in ("cut.img.gz", "other.img", "missing.img"):
+        with pytest.raises(SystemExit):
+            server.add(name)
+    assert server.images() == {}
+
+
+def test_only_an_armed_pi_gets_a_job(image, serve):
+    url = serve(server.Handler)
+    assert fetch(f"{url}/job/{PI}")[0] == 404
+    assert not (server.TFTP / PI).exists()
+    server.arm([PI], None, None)
+    status, body = fetch(f"{url}/job/{PI}")
+    assert status == 200 and b"IMAGE=test.img.gz" in body
+    assert (server.TFTP / PI / "config.txt").exists()
+    assert fetch(f"{url}/job/aaaaaaaa")[0] == 404
+
+
+def test_done_disarms_but_only_for_the_right_job(image, serve):
+    url = serve(server.Handler)
+    server.arm([PI], None, None)
+    assert fetch(f"{url}/status/{PI}", b"job=wrong&state=done")[0] == 409
+    assert server.read_json(server.JOBS / f"{PI}.json")["armed"]
+    job = server.read_json(server.JOBS / f"{PI}.json")["job"]
+    assert fetch(f"{url}/status/{PI}", f"job={job}&state=done".encode())[0] == 200
+    assert not server.read_json(server.JOBS / f"{PI}.json")["armed"]
+    assert not (server.TFTP / PI).is_symlink()
+
+
+def test_files_outside_the_image_store_are_not_served(image, serve):
+    url = serve(server.Handler)
+    for path in ("/images/../jobs/x.json", "/images/nope.img.gz", "/boot/config.txt", "/ui-password", "/ssh/id_ed25519"):
+        assert fetch(url + path)[0] == 404
+
+
+def test_private_keys_are_refused():
+    assert server.parse_keys(f"# mine\n{KEY}\n") == [KEY]
+    with pytest.raises(ValueError, match="PRIVATE"):
+        server.parse_keys("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+    with pytest.raises(ValueError, match="key 2"):
+        server.parse_keys(f"{KEY}\nssh-ed25519 nonsense\n")
+
+
+def test_customization_reaches_the_pi():
+    (server.CUSTOM / "authorized_keys").write_text(KEY + "\n")
+    (server.CUSTOM / "rootfs" / "etc").mkdir(parents=True)
+    (server.CUSTOM / "rootfs" / "etc" / "a.conf").write_text("a")
+    (server.CUSTOM / "customize.sh").write_text("touch /x\n")
+    server.set_password("a good password")
+    files = tar_contents()
+    assert files["authorized_keys"] == KEY + "\n"
+    assert files["rootfs/etc/a.conf"] == "a"
+    assert files["customize.sh"].startswith("echo 'wlanpi:$6$") and files["customize.sh"].endswith("touch /x\n")
+
+
+def test_remote_start_key_is_limited_to_one_command():
+    server.set_remote_start(True)
+    script = tar_contents()["customize.sh"]
+    assert 'command="/usr/local/sbin/netboot-now",restrict ssh-ed25519 ' in script
+    assert "PRIVATE" not in script
+    server.set_remote_start(False)
+    assert "customize.sh" not in tar_contents()
+
+
+@pytest.mark.parametrize("script", [server.GO, server.BLANK, (server.SRC / "init").read_text(), (server.SRC / "udhcpc.sh").read_text()])
+def test_shell_scripts_parse(script):
+    subprocess.run(["sh", "-n"], input=script, text=True, check=True, timeout=10)
+
+
+def test_tftp_log_fills_the_seen_list():
+    server.TFTP_LOG.parent.mkdir()
+    server.TFTP_LOG.write_text(f"Jan  1 10:00:00 dnsmasq-tftp[7]: file /data/tftp/{PI}/start4.elf not found for 192.0.2.50\n")
+    server.read_tftp_log()
+    assert server.read_json(server.SEEN / f"{PI}.json")["ip"] == "192.0.2.50"
+
+
+def test_a_pi_can_add_itself_with_its_hostname(image, serve):
+    url = serve(server.Handler)
+    assert fetch(f"{url}/add/{PI}/wlanpi-abc.local")[0] == 200
+    assert fetch(f"{url}/add/{PI}/%3Cscript%3E")[0] == 400
+    assert fetch(f"{url}/add/nope/wlanpi-abc")[0] == 404
+    fetch(f"{url}/job/{PI}")  # Later contact without a hostname keeps the name.
+    assert server.read_json(server.SEEN / f"{PI}.json")["host"] == "wlanpi-abc"
+    server.arm([PI], None, None)
+    assert server.read_json(server.JOBS / f"{PI}.json")["label"] == "wlanpi-abc"

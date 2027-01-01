@@ -1,0 +1,10 @@
+# Rename to customize.sh to use it. Runs as root inside the new system, before
+# its first boot. If any command fails, the install stops and the card is left
+# unbootable, so the Pi can netboot and try again.
+# Available: $SERIAL, $LABEL, $IMAGE. There is no DNS here, so no apt install.
+
+# To set the wlanpi password, use ./netboot password or the web page instead.
+
+# Examples:
+# systemctl disable some-service
+# chown wlanpi:wlanpi /home/wlanpi/some-file

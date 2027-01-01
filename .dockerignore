@@ -1,0 +1,4 @@
+*
+!app/
+!installer/
+**/__pycache__

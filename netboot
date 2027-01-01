@@ -1,0 +1,5 @@
+#!/bin/sh
+# Run ./netboot --help for the commands.
+cd "$(dirname "$0")" || exit 1
+[ -t 0 ] || T=-T
+exec docker compose exec $T web python3 server.py "$@"

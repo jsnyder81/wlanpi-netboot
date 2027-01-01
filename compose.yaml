@@ -1,0 +1,61 @@
+# Settings are in .env. Copy .env.example to .env and edit it first.
+name: wlanpi-netboot
+
+x-service: &service
+  build: .
+  image: wlanpi-netboot
+  init: true
+  network_mode: host
+  restart: unless-stopped
+  env_file: .env
+
+x-needs-setup: &needs-setup
+  setup:
+    condition: service_completed_successfully
+
+services:
+  # Checks .env and writes the DHCP and TFTP configuration, then exits.
+  setup:
+    <<: *service
+    command: python3 settings.py
+    restart: "no"
+    volumes:
+      - ${DATA_DIR:-./data}:/data
+
+  # Kea. Runs only while COMPOSE_PROFILES in .env contains dhcp.
+  dhcp:
+    <<: *service
+    command: python3 settings.py run-dhcp
+    profiles: [dhcp]
+    depends_on: *needs-setup
+    volumes:
+      - ${DATA_DIR:-./data}/conf:/data/conf
+      - ${DATA_DIR:-./data}/kea:/var/lib/kea
+
+  tftp:
+    <<: *service
+    command: dnsmasq -k -C /data/conf/dnsmasq.conf
+    depends_on: *needs-setup
+    volumes:
+      - ${DATA_DIR:-./data}/conf:/data/conf:ro
+      - ${DATA_DIR:-./data}/tftp:/data/tftp:ro
+      - ${DATA_DIR:-./data}/log:/data/log
+
+  # Images and install status for the Pis. No login.
+  http:
+    <<: *service
+    command: python3 server.py serve
+    depends_on: *needs-setup
+    volumes:
+      - ${DATA_DIR:-./data}:/data
+      - ./custom:/custom:ro
+
+  # Web page, MCP server and the ./netboot command. Needs a login.
+  web:
+    <<: *service
+    command: python3 web.py
+    depends_on: *needs-setup
+    volumes:
+      - ${DATA_DIR:-./data}:/data
+      - ./drop:/drop:ro
+      - ./custom:/custom

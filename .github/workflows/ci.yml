@@ -1,0 +1,36 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: sudo apt-get update && sudo apt-get install -y mtools dosfstools
+      - run: pip install tox
+      - run: tox -e lint
+      - run: tox
+  image:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and check the settings code against this machine
+        run: |
+          cp .env.example .env
+          ip=$(hostname -I | awk '{print $1}')
+          sed -i "s/^SERVER_IP=.*/SERVER_IP=$ip/; s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=/; s/^RELEASE=.*/RELEASE=/" .env
+          docker compose up -d --build
+          sleep 5
+          docker compose logs
+          curl -fsS "http://$ip:8069/health"
+          test "$(docker compose ps --status running --format '{{.Service}}' | wc -l)" = 3

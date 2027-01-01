@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WLAN Pi netboot</title>
+<style>
+:root {
+  --bench: #e9eef0; --sheet: #fbfdfd; --ink: #15282e; --soft: #536970; --rule: #c6d2d5;
+  --mat: #0b6a72; --mat-ink: #fff; --armed: #a85800; --armed-wash: #fdf0dc; --bad: #b0281a; --field: #fff;
+  --face: Seravek, "Gill Sans Nova", Ubuntu, Calibri, "Source Sans 3", "DejaVu Sans", sans-serif;
+  --code: ui-monospace, "Cascadia Code", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) { :root {
+  --bench: #17272c; --sheet: #1f3239; --ink: #e6eff1; --soft: #9fb3b9; --rule: #3a5058;
+  --mat: #54bdc4; --mat-ink: #0c2125; --armed: #f2b04f; --armed-wash: #3c3220; --bad: #ff9486; --field: #17272c;
+  color-scheme: dark;
+} }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bench); color: var(--ink); font: 16px/1.45 var(--face); }
+main, header { max-width: 1180px; margin: 0 auto; padding: 0 24px; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 20px; padding-top: 28px; padding-bottom: 20px; }
+h1 { font-size: 28px; font-weight: 600; margin: 0; letter-spacing: -.01em; }
+h2 { font-size: 20px; font-weight: 600; margin: 0 0 4px; }
+h3 { font-size: 16px; font-weight: 600; margin: 24px 0 4px; }
+p { margin: 0 0 12px; max-width: 68ch; }
+.soft { color: var(--soft); }
+.bad { color: var(--bad); }
+code, textarea.code { font-family: var(--code); font-size: 14px; }
+main { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 40px; padding-bottom: 64px; }
+.wide { grid-column: 1 / -1; }
+@media (max-width: 940px) { main { grid-template-columns: minmax(0, 1fr); gap: 36px; } }
+
+button, .button { font: inherit; font-weight: 600; color: var(--mat); background: none; border: 1px solid currentColor; border-radius: 4px; padding: 6px 14px; min-height: 36px; cursor: pointer; }
+button:hover { background: color-mix(in srgb, currentColor 10%, transparent); }
+button.main { background: var(--mat); border-color: var(--mat); color: var(--mat-ink); }
+button.main:hover { filter: brightness(1.1); }
+button.erase { background: var(--armed); border-color: var(--armed); color: var(--sheet); }
+button.quiet { border-color: transparent; padding: 6px 8px; font-weight: 400; text-decoration: underline; text-underline-offset: 3px; }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 3px solid var(--mat); outline-offset: 2px; }
+input, select, textarea { font: inherit; color: var(--ink); background: var(--field); border: 1px solid var(--soft); border-radius: 4px; padding: 6px 10px; min-height: 36px; max-width: 100%; }
+textarea { width: 100%; resize: vertical; line-height: 1.5; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+#pis { background: var(--sheet); border-top: 3px solid var(--mat); margin-top: 16px; }
+.pi { display: grid; grid-template-columns: 46px minmax(0, 1fr) auto; gap: 4px 18px; align-items: center; padding: 18px 20px; border-bottom: 1px solid var(--rule); }
+.pi.is-armed { background: var(--armed-wash); }
+.pi .who { font-size: 18px; font-weight: 600; overflow-wrap: anywhere; }
+.pi .acts { display: flex; gap: 4px; align-items: center; justify-content: flex-end; flex-wrap: wrap; }
+.pi .more { grid-column: 2 / -1; margin-top: 6px; }
+.empty { padding: 28px 20px; }
+@media (max-width: 620px) { main, header { padding-left: 16px; padding-right: 16px; } .pi { padding: 16px; } .pi .acts { grid-column: 2 / -1; justify-content: flex-start; } .pi .more { grid-column: 1 / -1; } }
+
+/* The SD card: outline is the state, fill is how much is written. */
+.card { width: 46px; height: 60px; display: block; }
+.card .edge { fill: none; stroke: var(--soft); stroke-width: 2.5; stroke-linejoin: round; }
+.card .pins { fill: var(--soft); }
+.card .fill { fill: var(--mat); transition: y .6s, height .6s; }
+.card.armed .edge { stroke: var(--armed); stroke-dasharray: 5 3; } .card.armed .pins { fill: var(--armed); }
+.card.writing .edge, .card.done .edge { stroke: var(--mat); } .card.writing .pins { fill: var(--mat); } .card.done .pins { fill: var(--sheet); }
+.card.error .edge { stroke: var(--bad); } .card.error .pins { fill: var(--bad); }
+@media (prefers-reduced-motion: reduce) { .card .fill { transition: none; } }
+
+.cmd { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: center; background: var(--field); border: 1px solid var(--rule); border-radius: 4px; padding: 6px 6px 6px 12px; margin: 4px 0 14px; max-width: 760px; }
+.cmd code { overflow-x: auto; white-space: nowrap; padding: 4px 0; }
+details { margin-top: 12px; }
+summary { color: var(--mat); font-weight: 600; cursor: pointer; width: fit-content; padding: 4px 0; }
+details > div { padding-top: 8px; }
+.list { list-style: none; margin: 12px 0 0; padding: 0; border-top: 1px solid var(--rule); }
+.list li { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--rule); }
+.list .acts { display: flex; flex-shrink: 0; gap: 2px; align-items: center; }
+.list b { font-weight: 600; overflow-wrap: anywhere; }
+.list small { display: block; font-size: 14px; color: var(--soft); }
+#custom { border-top: 3px solid var(--mat); padding-top: 24px; }
+.cols { display: grid; grid-template-columns: 1fr 1fr; gap: 0 40px; }
+@media (max-width: 780px) { .cols { grid-template-columns: minmax(0, 1fr); } }
+#task { background: var(--mat); color: var(--mat-ink); position: sticky; top: 0; z-index: 2; }
+#task div { max-width: 1180px; margin: 0 auto; padding: 10px 24px; }
+#task.failed { background: var(--bad); color: var(--sheet); }
+#task button { color: inherit; }
+#note { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--ink); color: var(--sheet); padding: 10px 18px; border-radius: 4px; max-width: min(90vw, 60ch); z-index: 3; }
+#note.failed { background: var(--bad); }
+[hidden] { display: none !important; }
+pre { font: 13px/1.5 var(--code); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--field); border: 1px solid var(--rule); padding: 12px; max-height: 260px; overflow: auto; }
+</style>
+
+<div id="task" role="status" hidden><div class="row"><span id="tasktext"></span><button class="quiet" id="taskclose" hidden>Dismiss</button></div></div>
+<header><h1>WLAN Pi netboot</h1><span class="soft" id="where"></span></header>
+<main>
+  <p class="bad wide" id="dhcp" role="alert" hidden></p>
+  <section>
+    <h2>Pis</h2>
+    <p class="soft">A Pi is only erased while it's armed. It disarms itself after a successful install.</p>
+    <div id="pis"></div>
+    <form class="row" id="addpi" style="margin-top:16px">
+      <label for="newserial">Add a Pi by serial</label>
+      <input id="newserial" size="11" maxlength="16" placeholder="1a2b3c4d" autocomplete="off" spellcheck="false">
+      <button>Add Pi</button>
+    </form>
+    <details id="find">
+      <summary>How to find the serial</summary>
+      <div id="findbody"></div>
+    </details>
+  </section>
+  <section>
+    <h2>Images</h2>
+    <p class="soft" id="space"></p>
+    <ul class="list" id="images"></ul>
+    <h3>Releases on GitHub</h3>
+    <ul class="list" id="releases"></ul>
+    <h3>Your own build</h3>
+    <p class="soft">A .img, .img.gz, .img.xz or .zip file.</p>
+    <div class="row"><input type="file" id="file" accept=".img,.gz,.xz,.zip" aria-label="Image file"><button id="upload">Upload</button></div>
+    <ul class="list" id="drop" hidden></ul>
+  </section>
+  <section class="wide" id="custom">
+    <h2>Added to every install</h2>
+    <p class="soft">Changes apply to the next install. Pis that are already installed don't change.</p>
+    <p class="bad" id="customproblem" hidden></p>
+    <div class="cols">
+      <div>
+        <h3><label for="keys">SSH keys for wlanpi</label></h3>
+        <p class="soft">Public keys, one per line.</p>
+        <textarea class="code" id="keys" rows="5" spellcheck="false" wrap="off"></textarea>
+        <div class="row"><button data-save="keys">Save keys</button></div>
+        <h3><label for="password">Password for wlanpi</label></h3>
+        <p class="soft" id="passwordstate"></p>
+        <div class="row"><input type="password" id="password" autocomplete="new-password"><button data-save="password">Save password</button><button class="quiet" id="clearpassword">Use the default</button></div>
+        <h3>Remote start</h3>
+        <p class="soft">Adds a key to each install that lets this server restart the Pi into the installer. The key can't do anything else, and only works while the Pi is armed.</p>
+        <label class="row"><input type="checkbox" id="remote" style="min-height:0;width:18px;height:18px"> Let this server start installs</label>
+        <h3>Extra files</h3>
+        <p class="soft">Put them in <code>custom/rootfs</code> on the server. <code>custom/rootfs/etc/foo.conf</code> becomes <code>/etc/foo.conf</code>.</p>
+        <ul class="list" id="files" hidden></ul>
+      </div>
+      <div>
+        <h3><label for="script">Script</label></h3>
+        <p class="soft">Runs as root inside the new system before its first boot. If a command fails, the install stops. There's no DNS, so <code>apt install</code> won't work here.</p>
+        <textarea class="code" id="script" rows="14" spellcheck="false" wrap="off" placeholder="systemctl disable some-service"></textarea>
+        <div class="row"><button data-save="script">Save script</button></div>
+      </div>
+    </div>
+  </section>
+</main>
+<div id="note" role="alert" hidden></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) k in n ? n[k] = v : n.setAttribute(k, v);
+  n.append(...kids.filter(k => k != null && k !== false));
+  return n;
+};
+let S = null, rel = null, relError = "", open = {}, draft = {}, dismissed = 0, noteTimer, lastPis = "", lastImages = "";
+
+function note(text, failed) {
+  $("note").textContent = text; $("note").className = failed ? "failed" : ""; $("note").hidden = false;
+  clearTimeout(noteTimer); noteTimer = setTimeout(() => $("note").hidden = true, failed ? 9000 : 3000);
+}
+async function call(path, body, done) {
+  try {
+    const r = await fetch("/api/" + path, body === undefined ? {} : { method: "POST", headers: { "X-Netboot": "1", "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (!r.ok) throw Error(j.error);
+    if (body !== undefined) { S = j; draw(true); }
+    if (done) note(done);
+    return j;
+  } catch (e) { if (body !== undefined) note(e.message === "Failed to fetch" ? "Can't reach the server" : e.message, true); throw e; }
+}
+const act = (path, body, done) => call(path, body, done).catch(() => {});
+
+// Clipboard access needs HTTPS, which this page usually doesn't have.
+async function copy(text, button) {
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; } catch {
+    const t = el("textarea", { value: text, readOnly: true, style: "position:fixed;top:0;opacity:0" });
+    document.body.append(t); t.select(); ok = document.execCommand("copy"); t.remove(); button.focus();
+  }
+  button.textContent = ok ? "Copied" : "Select it and copy";
+  setTimeout(() => button.textContent = "Copy", 1800);
+}
+const command = text => { const b = el("button", { type: "button", ariaLabel: "Copy: " + text }, "Copy"); b.onclick = () => copy(text, b); return el("div", { className: "cmd" }, el("code", { tabIndex: 0 }, text), b); };
+
+function ago(t) {
+  if (!t) return "";
+  const m = Math.max(0, (Date.now() - new Date(t.replace(" ", "T"))) / 6e4);
+  return m < 1.5 ? "just now" : m < 90 ? Math.round(m) + " minutes ago" : m < 2880 ? Math.round(m / 60) + " hours ago" : Math.round(m / 1440) + " days ago";
+}
+const size = b => b > 1e9 ? (b / 1e9).toFixed(1) + " GB" : Math.round(b / 1e6) + " MB";
+const WHY = {
+  "no-sd-card": "no SD card found. Put one in", "sd-card-too-small": "the SD card is too small", "checksum-mismatch": "the image was damaged on the way",
+  "write-failed": "couldn't write to the SD card", "erase-failed": "couldn't write to the SD card", "custom-download": "couldn't fetch your keys and files. Check the section below",
+  "mount-root": "couldn't open the new system", "mount-boot": "couldn't open the boot partition", "no-wlanpi-user": "this image has no wlanpi user",
+};
+function describe(p) {
+  const st = p.state || "";
+  if (st === "writing") { const n = parseInt(p.detail) || 0; return { kind: "writing", pct: n, text: `Writing ${p.image}, ${n}%` }; }
+  if (st === "armed") return { kind: "armed", pct: 0, text: `Armed for ${p.image}. ${p.detail === "restarting" ? "Restarting into the installer" : "Waiting for it to netboot"}` };
+  if (st === "error") {
+    const script = /^customize\.sh-exit-(\d+)/.exec(p.detail);
+    return { kind: "error", pct: 0, bad: true, text: "Install failed: " + (script ? `your script stopped with exit code ${script[1]}` : WHY[p.detail] || p.detail || "unknown reason") + (p.armed ? "" : ". Disarmed") };
+  }
+  if (st === "installed") return { kind: "done", pct: 100, text: `Installed ${p.image} ${ago(p.time)}` };
+  if (st.startsWith("first boot")) {
+    const r = st.split(": ")[1];
+    return r === "pass" ? { kind: "done", pct: 100, text: `Installed ${p.image}. First-boot checks passed` }
+      : r === "fail" ? { kind: "done", pct: 100, bad: true, text: `Installed ${p.image}. First-boot checks failed: ${p.detail}` }
+      : { kind: "done", pct: 100, text: `Installed ${p.image}. First-boot checks: ${r}` };
+  }
+  return { kind: "", pct: 0, text: "Not armed" };
+}
+function sdCard(d) {
+  const NS = "http://www.w3.org/2000/svg", s = document.createElementNS(NS, "svg");
+  const put = (tag, a) => { const n = document.createElementNS(NS, tag); for (const k in a) n.setAttribute(k, a[k]); s.append(n); };
+  s.setAttribute("viewBox", "0 0 46 60"); s.setAttribute("class", "card " + d.kind); s.setAttribute("aria-hidden", "true");
+  const shape = "M4 2H32L44 14V56a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Z", h = 56 * d.pct / 100, id = "c" + Math.random().toString(36).slice(2);
+  s.innerHTML = `<clipPath id="${id}"><path d="${shape}"/></clipPath>`;
+  put("rect", { class: "fill", x: 0, width: 46, y: 58 - h, height: h, "clip-path": `url(#${id})` });
+  for (const x of [8, 14, 20, 26]) put("rect", { class: "pins", x, y: 7, width: 3.5, height: 10 });
+  put("path", { class: "edge", d: shape });
+  return s;
+}
+
+function piRow(p) {
+  const d = describe(p), who = p.name || p.serial, mode = open[p.serial];
+  const set = m => { open[p.serial] = m; draw(true); };
+  const acts = el("div", { className: "acts" });
+  if (p.armed) {
+    acts.append(p.state === "writing" ? "" : el("button", { type: "button", ariaExpanded: mode !== "closed", onclick: () => set(mode === "closed" ? "" : "closed") }, mode === "closed" ? "Show commands" : "Hide commands"),
+      el("button", { type: "button", onclick: () => { if (p.state !== "writing" || confirm(`${who} is being written. Disarming doesn't stop that. Disarm anyway?`)) act("disarm", { serial: p.serial }, `Disarmed ${who}`); } }, "Disarm"));
+  } else if (mode !== "arm") {
+    acts.append(el("button", { type: "button", className: "quiet", onclick: () => set(mode === "name" ? "" : "name") }, p.name ? "Rename" : "Name it"),
+      el("button", { type: "button", className: "main", disabled: !S.images.length, onclick: () => set("arm") }, "Arm"));
+  }
+  const more = el("div", { className: "more" });
+  if (mode === "arm" && !p.armed) {
+    const pick = el("select", { ariaLabel: "Image" }, ...S.images.map(i => el("option", { value: i.name, selected: i.default }, i.name)));
+    if (draft["img" + p.serial]) pick.value = draft["img" + p.serial];
+    pick.onchange = () => draft["img" + p.serial] = pick.value;
+    more.append(el("p", {}, `This erases the SD card in ${who} the next time it netboots, then installs:`),
+      el("div", { className: "row" }, pick,
+        el("button", { type: "button", className: "erase", onclick: async () => { open[p.serial] = ""; await act("arm", { serial: p.serial, image: pick.value }, `Armed ${who}`); } }, `Arm ${who}`),
+        el("button", { type: "button", className: "quiet", onclick: () => set("") }, "Cancel")));
+  }
+  if (mode === "name" && !p.armed) {
+    const f = el("input", { value: p.name, placeholder: "wlanpi-abc", ariaLabel: "Name", autocomplete: "off", id: "name" + p.serial });
+    more.append(el("form", { className: "row", onsubmit: e => { e.preventDefault(); open[p.serial] = ""; act("name", { serial: p.serial, name: f.value.trim() }, "Saved"); } },
+      f, el("button", {}, "Save name"), el("button", { type: "button", className: "quiet", onclick: () => { if (confirm(`Remove ${who} from this list? It comes back if it netboots again.`)) act("forget", { serial: p.serial }, `Removed ${who}`); } }, "Remove from list")));
+  }
+  if (p.armed && mode !== "closed" && p.state !== "writing") {
+    const go = `curl -s http://${S.server}/go | sudo sh`, blank = `curl -s http://${S.server}/blank | sudo sh`, host = /^wlanpi-[0-9a-f]{3}$/.test(p.name) ? p.name + ".local" : p.ip;
+    if (p.remote) {
+      const b = el("button", { type: "button", className: "erase" }, "Start install now");
+      b.onclick = async () => { b.disabled = true; b.textContent = "Starting"; await act("start", { serial: p.serial }, `${who} is restarting`); b.disabled = false; b.textContent = "Start install now"; };
+      more.append(el("p", {}, `If ${who} is on, this server can restart it into the installer:`), el("p", {}, b));
+    }
+    more.append(el("p", {}, p.remote ? "Or run this on the Pi:" : "If it still boots, run this on the Pi:"), command(go));
+    if (host) more.append(el("p", {}, "Or the same thing from your computer:"), command(`ssh -t wlanpi@${host} '${go}'`));
+    more.append(el("p", {}, "If that doesn't start the installer, erase the card so it has to netboot. The Pi won't boot again until the install finishes:"), command(blank),
+      el("p", { className: "soft" }, "With a blank card, just put it in and power on."));
+  }
+  if (p.log && mode !== "arm" && (!p.armed || p.state === "error")) {
+    const show = el("button", { type: "button", className: "quiet", style: "margin-left:-8px" }, "Show script output");
+    show.onclick = async () => { const r = await fetch("/api/log/" + p.serial); show.replaceWith(el("pre", {}, await r.text() || "(no output)")); };
+    more.append(show);
+  }
+  const sub = [el("code", {}, p.serial)];
+  if (p.ip) sub.push(" at " + p.ip);
+  if (p.seen) sub.push(", last heard from " + ago(p.seen));
+  return el("div", { className: "pi" + (p.armed ? " is-armed" : "") }, sdCard(d),
+    el("div", {}, el("div", { className: "who" }, who), el("div", { className: d.bad ? "bad" : "" }, d.text), el("div", { className: "soft" }, ...sub)),
+    acts, more.childNodes.length ? more : null);
+}
+
+function drawImages() {
+  $("images").replaceChildren(...(S.images.length ? S.images.map(i => el("li", {}, el("div", {}, el("b", {}, i.name), el("small", {}, size(i.bytes) + (i.default ? ", used by default" : ""))),
+    el("div", { className: "acts" }, !i.default && el("button", { className: "quiet", onclick: () => act("default", { image: i.name }, `${i.name} is now the default`) }, "Make default"),
+      !i.default && el("button", { className: "quiet", onclick: () => confirm(`Delete ${i.name} from this server?`) && act("remove", { image: i.name }, `Deleted ${i.name}`) }, "Delete"))))
+    : [el("li", {}, "No images yet. Add a release below.")]));
+  const have = new Set(S.images.map(i => i.name));
+  $("releases").replaceChildren(...(relError ? [el("li", {}, el("span", { className: "bad" }, relError), el("button", { className: "quiet", onclick: loadReleases }, "Try again"))]
+    : !rel ? [el("li", { className: "soft" }, "Loading")]
+    : rel.slice(0, open.allreleases ? 30 : 5).map(r => el("li", {}, el("div", {}, el("b", {}, r.tag), el("small", {}, `${r.pre ? "Pre-release" : "Stable"}, ${r.date}, ${size(r.mb * 1048576)}`)),
+      have.has(r.tag) ? el("span", { className: "soft" }, "On this server") : el("button", { disabled: S.task.running, onclick: () => { act("add", { tag: r.tag }); } }, "Add")))));
+  if (rel && rel.length > 5 && !open.allreleases) $("releases").append(el("li", {}, el("button", { className: "quiet", onclick: () => { open.allreleases = true; draw(true); } }, `Show all ${rel.length}`)));
+  $("drop").hidden = !S.drop.length;
+  $("drop").replaceChildren(...S.drop.map(f => el("li", {}, el("div", {}, el("b", {}, f), el("small", {}, "In the drop folder")),
+    el("button", { disabled: S.task.running, onclick: () => { const n = prompt("Name for this image", f.replace(/^wlanpi-os-/, "").replace(/(-full)?(\.img)?\.(gz|xz|zip|img)$/, "")); if (n) act("add-drop", { file: f, as: n.trim() }); } }, "Add"))));
+}
+
+function drawFind() {
+  const serial = "tail -c 9 /proc/device-tree/serial-number | tr -d '\\0'";
+  $("findbody").append(
+    el("p", {}, "Easiest: run this on the Pi and it adds itself to the list, with its hostname as its name. Nothing on the Pi changes:"), command(`curl -s "http://${S.server}/add/$(${serial})/$(hostname)"`),
+    el("p", {}, "To see the serial, run this on the Pi:"), command(`${serial}; echo`),
+    el("p", {}, "Or from your computer, with the Pi's own name in place of wlanpi-xxx:"), command(`ssh wlanpi@wlanpi-xxx.local "${serial}; echo"`),
+    el("p", { className: "soft" }, "If the Pi doesn't boot, power it on with no SD card and Ethernet connected. If network is in its boot order, it shows up here within a few minutes."));
+}
+
+function draw(force) {
+  if (!S) return;
+  if (!$("findbody").childNodes.length) { drawFind(); $("find").open = !S.pis.length; }
+  $("where").textContent = `Serving Pis at ${S.server}. ` + (S.dhcp.here ? "DHCP runs here." : `DHCP is yours: set option 66 to ${S.server.split(":")[0]}.`);
+  $("dhcp").hidden = !S.dhcp.problem; $("dhcp").textContent = S.dhcp.problem;
+  $("space").textContent = `${size(S.free)} free on the server.`;
+  // Redraw only when something changed, and never under someone's typing.
+  const pis = JSON.stringify([S.pis, S.images.map(i => i.name), Math.floor(Date.now() / 6e4)]), typing = $("pis").contains(document.activeElement) && /INPUT|SELECT/.test(document.activeElement.tagName);
+  if (force || (pis !== lastPis && !typing)) {
+    lastPis = pis;
+    $("pis").replaceChildren(...(S.pis.length ? S.pis.map(piRow) : [el("div", { className: "empty" }, el("p", {}, "No Pis yet. Any Pi that netboots shows up here, or you can add one below."))]));
+  }
+  const im = JSON.stringify([S.images, S.drop, S.task.running, rel, relError, open.allreleases]);
+  if (im !== lastImages) { lastImages = im; drawImages(); }
+  const t = S.task, last = t.lines[t.lines.length - 1] || "", m = /^downloaded (\d+) of (\d+) MiB/.exec(last.trim());
+  const show = t.id && (t.running || dismissed !== t.id);
+  $("task").hidden = !show; $("task").className = t.running || t.ok ? "" : "failed"; $("taskclose").hidden = t.running;
+  $("tasktext").textContent = t.running ? `${t.title}: ${m ? `downloading, ${Math.floor(100 * m[1] / m[2])}%` : last || "starting"}` : t.ok ? `${t.title}: done` : `${t.title} failed: ${last.replace(/^error: /, "")}`;
+  const c = S.custom;
+  for (const [id, v] of [["keys", c.keytext], ["script", c.script]]) if (draft[id] === undefined && $(id).value !== v) $(id).value = v;
+  $("customproblem").hidden = !c.problem; $("customproblem").textContent = c.problem;
+  $("passwordstate").textContent = c.password ? "Your password is set on every install." : "Not set. WLAN Pi OS will ask for a new password at the first login, and SSH keys won't work in scripts until then.";
+  $("clearpassword").hidden = !c.password; $("remote").checked = c.remote;
+  $("files").hidden = !c.files.length; $("files").replaceChildren(...c.files.map(f => el("li", {}, el("code", {}, f))));
+}
+
+for (const id of ["keys", "script"]) $(id).oninput = () => draft[id] = true;
+for (const b of document.querySelectorAll("[data-save]")) b.onclick = async () => {
+  const id = b.dataset.save, v = $(id).value;
+  if (id === "password" && !v) return note("Type a password first", true);
+  try { await call(id, { text: v }); delete draft[id]; if (id === "password") $(id).value = ""; draw(); note({ keys: "Keys saved", script: "Script saved", password: "Password saved" }[id]); } catch {}
+};
+$("clearpassword").onclick = () => act("password", { text: "" }, "Using the image's default password");
+$("remote").onchange = e => act("remote-start", { on: e.target.checked }, e.target.checked ? "On for the next installs" : "Off for the next installs");
+$("taskclose").onclick = () => { dismissed = S.task.id; draw(); };
+$("addpi").onsubmit = e => {
+  e.preventDefault();
+  const s = $("newserial").value.trim().toLowerCase().replace(/^0x/, "").slice(-8);
+  if (!/^[0-9a-f]{8}$/.test(s)) return note("A serial is 8 digits and letters a to f, such as 1a2b3c4d", true);
+  const old = S.pis.find(p => p.serial === s);
+  if (old) return note("That Pi is already in the list");
+  open[s] = "name"; $("newserial").value = ""; act("name", { serial: s, name: "" });
+};
+$("upload").onclick = () => {
+  const f = $("file").files[0];
+  if (!f) return note("Choose a file first", true);
+  const x = new XMLHttpRequest(), b = $("upload");
+  x.open("PUT", "/api/upload/" + encodeURIComponent(f.name.replace(/[^A-Za-z0-9._-]/g, "-"))); x.setRequestHeader("X-Netboot", "1");
+  x.upload.onprogress = e => b.textContent = `Uploading ${Math.floor(100 * e.loaded / e.total)}%`;
+  x.onloadend = () => { b.disabled = false; b.textContent = "Upload"; let j = {}; try { j = JSON.parse(x.responseText); } catch {} if (x.status === 200) { $("file").value = ""; S = j; draw(); } else note(j.error || "The upload failed", true); };
+  b.disabled = true; x.send(f);
+};
+async function loadReleases() { relError = ""; rel = null; draw(); try { rel = await call("releases"); } catch (e) { relError = e.message; } draw(); }
+async function poll() {
+  try { S = await call("state"); if (!$("note").hidden && $("note").textContent === "Can't reach the server") $("note").hidden = true; draw(); } catch { note("Can't reach the server", true); }
+  setTimeout(poll, document.hidden ? 15000 : S?.task.running || S?.pis.some(p => p.armed) ? 2000 : 5000);
+}
+poll(); loadReleases();
+</script>
+</html>

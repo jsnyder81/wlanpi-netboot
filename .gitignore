@@ -1,0 +1,13 @@
+.env
+data/
+drop/*
+!drop/.gitkeep
+custom/*
+!custom/customize.sh.example
+!custom/rootfs/
+custom/rootfs/*
+!custom/rootfs/.gitkeep
+__pycache__/
+.tox/
+.pytest_cache/
+.ruff_cache/
