@@ -211,6 +211,6 @@ def test_upgrade_does_not_start_if_sudo_would_ask_for_a_password(tmp_path, sudo_
         (tmp_path / name).write_text(f'#!/bin/sh\necho ran >> "{tmp_path}/{name}.ran"\nexit {code}\n')
         (tmp_path / name).chmod(0o755)
     env = {"PATH": f"{tmp_path}:/usr/bin:/bin", "SSH_ORIGINAL_COMMAND": "ab12"}
-    r = subprocess.run(["sh", "-c", server.UPGRADE], env=env, text=True, capture_output=True, timeout=10)
+    r = subprocess.run(["sh", "-c", server.UPGRADE], env=env, text=True, capture_output=True, timeout=10, check=False)
     assert want in r.stdout
     assert (tmp_path / "systemd-run.ran").exists() == (sudo_exit == 0)
