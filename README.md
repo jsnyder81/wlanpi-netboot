@@ -30,6 +30,9 @@ docker compose logs setup web
 
 In `.env`, set at least `SERVER_IP` and `DHCP_POOL`. The `setup` log says if something is wrong. The `web` log shows the password for the web page at `http://SERVER_IP:8070` (any user name). The first start also downloads the latest release, about 1.6 GB.
 
+> [!WARNING]
+> Every port is plain HTTP, with no HTTPS. Run this on a secure, trusted network, or put your own HTTPS proxy in front of the web page. See [Security](#security).
+
 ### Using Your Own DHCP Server
 
 Set `COMPOSE_PROFILES=` (empty) in `.env`. On your DHCP server, set option 66 (TFTP server name) to `SERVER_IP` for the Pis' subnet. It has to be an address, not a name. Options 43, 60 and 67 are not needed.
@@ -132,9 +135,22 @@ mcp_servers:
 
 ### Security
 
-- Port 8069 has no login, because the Pis use it. Anyone on the network can read the images, your files and script, and the hash of the `wlanpi` password there. Use a strong password.
-- Port 8070 needs a login but is not encrypted.
+This server has no HTTPS. Passwords, tokens and everything else it sends or receives can be read by anyone who can see the traffic. Run it in a secure environment, such as an isolated provisioning network, and never expose its ports to the internet.
+
+- Port 8069 is HTTP only and has no login, because the Pis use it. Anyone on the network can read the images, your files and script, and the hash of the `wlanpi` password there. Use a strong password.
+- Port 8070 (web page and MCP server) needs a login but is HTTP only, so the web password and MCP token cross the network unencrypted.
 - Netbooting is not authenticated. Another machine on the same network could pretend to be this server. Use a network you trust.
+
+#### Using an HTTPS Proxy
+
+You can put your own HTTPS reverse proxy in front of port 8070. None is included.
+
+- Give the web page its own host name. It does not work under a path such as `/netboot/`.
+- Pass the `Authorization` header through, and allow request bodies as large as the images you upload.
+- Use the `https://` address for MCP clients too.
+- Block port 8070 in the firewall for everything but the proxy. It listens on all of the server's addresses, so otherwise it can still be reached without HTTPS.
+
+Leave port 8069 as it is. The Pis connect to `SERVER_IP` over plain HTTP and cannot use HTTPS, so a proxy does not protect installs. They still need a trusted network.
 
 ## Components
 
