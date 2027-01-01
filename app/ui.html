@@ -93,14 +93,19 @@ pre { font: 13px/1.5 var(--code); white-space: pre-wrap; overflow-wrap: anywhere
     <h2>Pis</h2>
     <p class="soft">A Pi is only erased while it's armed. It disarms itself after a successful install.</p>
     <div id="pis"></div>
-    <form class="row" id="addpi" style="margin-top:16px">
-      <label for="newserial">Add a Pi by serial</label>
-      <input id="newserial" size="11" maxlength="16" placeholder="1a2b3c4d" autocomplete="off" spellcheck="false">
-      <button>Add Pi</button>
-    </form>
-    <details id="find">
-      <summary>How to find the serial</summary>
-      <div id="findbody"></div>
+    <h3>Add a Pi</h3>
+    <p>Run this on the Pi. It adds itself to the list, with its hostname as its name. Nothing on the Pi changes.</p>
+    <div id="selfadd"></div>
+    <details>
+      <summary>Add it by serial instead</summary>
+      <div>
+        <form class="row" id="addpi">
+          <label for="newserial">Serial</label>
+          <input id="newserial" size="11" maxlength="16" placeholder="1a2b3c4d" autocomplete="off" spellcheck="false">
+          <button>Add Pi</button>
+        </form>
+        <div id="findbody" style="margin-top:16px"></div>
+      </div>
     </details>
   </section>
   <section>
@@ -291,10 +296,10 @@ function drawImages() {
     el("button", { disabled: S.task.running, onclick: () => { const n = prompt("Name for this image", f.replace(/^wlanpi-os-/, "").replace(/(-full)?(\.img)?\.(gz|xz|zip|img)$/, "")); if (n) act("add-drop", { file: f, as: n.trim() }); } }, "Add"))));
 }
 
-function drawFind() {
+function drawAdd() {
   const serial = "tail -c 9 /proc/device-tree/serial-number | tr -d '\\0'";
+  $("selfadd").append(command(`curl -s "http://${S.server}/add/$(${serial})/$(hostname)"`));
   $("findbody").append(
-    el("p", {}, "Easiest: run this on the Pi and it adds itself to the list, with its hostname as its name. Nothing on the Pi changes:"), command(`curl -s "http://${S.server}/add/$(${serial})/$(hostname)"`),
     el("p", {}, "To see the serial, run this on the Pi:"), command(`${serial}; echo`),
     el("p", {}, "Or from your computer, with the Pi's own name in place of wlanpi-xxx:"), command(`ssh wlanpi@wlanpi-xxx.local "${serial}; echo"`),
     el("p", { className: "soft" }, "If the Pi doesn't boot, power it on with no SD card and Ethernet connected. If network is in its boot order, it shows up here within a few minutes."));
@@ -302,7 +307,7 @@ function drawFind() {
 
 function draw(force) {
   if (!S) return;
-  if (!$("findbody").childNodes.length) { drawFind(); $("find").open = !S.pis.length; }
+  if (!$("selfadd").childNodes.length) drawAdd();
   $("where").textContent = `Serving Pis at ${S.server}. ` + (S.dhcp.here ? "DHCP runs here." : `DHCP is yours: set option 66 to ${S.server.split(":")[0]}.`);
   $("dhcp").hidden = !S.dhcp.problem; $("dhcp").textContent = S.dhcp.problem;
   $("space").textContent = `${size(S.free)} free on the server.`;

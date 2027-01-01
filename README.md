@@ -63,7 +63,7 @@ sudo reboot
 
 ## Usage
 
-1. Open the web page. A Pi that has tried to netboot is already in the list. Under **How to find the serial**, the page has a command that makes a running Pi add itself, named after its hostname.
+1. Open the web page. A Pi that has tried to netboot is already in the list. Under **Add a Pi**, the page has a command that makes a running Pi add itself, named after its hostname.
 2. Press **Arm** and choose an image.
 3. Start the installer on the Pi. The page shows the exact command for a Pi that still boots. For a blank card, put it in and power on.
 4. Watch the progress on the page.
