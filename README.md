@@ -98,6 +98,25 @@ Set these on the web page, or edit `custom/`. They apply to the next install.
 
 Off by default. Turn it on with the web page or `./netboot remote-start on`. Each later install then gets an SSH key that lets this server restart the Pi into the installer. On the Pi, the key can only run `/usr/local/sbin/netboot-now`, which does nothing unless the server says that Pi is armed.
 
+### Upgrading Installed Pis
+
+Runs `wlanpi-update` on a Pi, which upgrades its WLAN Pi packages and keeps its data. It doesn't move the Pi to a new WLAN Pi OS release; reinstall for that. The Pi needs internet access.
+
+Off by default. Turn it on with the web page or `./netboot remote-upgrade on`. Each later install then gets a second SSH key that can only run `/usr/local/sbin/netboot-upgrade`. To allow it on a Pi that's already installed, run this on the Pi:
+
+```bash
+curl -s http://SERVER_IP:8069/allow-upgrade | sudo sh
+```
+
+Then press **Upgrade** on the page, or:
+
+```bash
+./netboot upgrade 1a2b3c4d      # or: all
+./netboot log --upgrade 1a2b3c4d
+```
+
+Config files changed on the Pi are kept. To take the permission back, turning the setting off isn't enough: also delete the `netboot-upgrade` line from `/root/.ssh/authorized_keys` on the Pi.
+
 ### MCP Server
 
 The address is `http://SERVER_IP:8070/mcp` (streamable HTTP, stateless), with the bearer token from the `web` log. It is read-only until `MCP_ALLOW_WRITE=1`. It cannot read or change the SSH keys, password or script. For LiteLLM:

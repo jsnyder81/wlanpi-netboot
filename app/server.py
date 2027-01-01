@@ -34,6 +34,7 @@ SERVER = os.environ.get("SERVER_IP", "")
 PORT = int(os.environ.get("HTTP_PORT") or 8069)
 API = os.environ.get("GITHUB_API") or f"https://api.github.com/repos/{os.environ.get('GITHUB_REPO') or 'WLAN-Pi/pi-gen'}"
 IMAGES, JOBS, REPORTS, SEEN = DATA / "images", DATA / "jobs", DATA / "reports", DATA / "seen"
+UPGRADES = DATA / "upgrades"
 TFTP_LOG = DATA / "log" / "tftp.log"
 SERIAL = re.compile(r"[0-9a-f]{8}")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -371,16 +372,20 @@ def remote_start_on():
     return (CUSTOM / "remote-start").exists() and KEYFILE.exists()
 
 
+def make_key(keyfile, comment):
+    if not keyfile.exists():
+        keyfile.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", str(keyfile)],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+
+
 def set_remote_start(on):
     if on:
-        if not KEYFILE.exists():
-            KEYFILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            subprocess.run(
-                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "netboot-server", "-f", str(KEYFILE)],
-                check=True,
-                capture_output=True,
-                timeout=30,
-            )
+        make_key(KEYFILE, "netboot-server")
         (CUSTOM / "remote-start").touch()
     else:
         (CUSTOM / "remote-start").unlink(missing_ok=True)
@@ -397,12 +402,9 @@ chmod 600 /root/.ssh/authorized_keys
 """
 
 
-def start(s):
-    job, seen = read_json(JOBS / f"{s}.json"), read_json(SEEN / f"{s}.json")
-    if not job or not job["armed"]:
-        die(f"{s} isn't armed")
-    if not job.get("remote"):
-        die(f"{s} wasn't installed with remote start on, so this server can't reach it. Use the /go command on the Pi this time")
+def ssh(keyfile, s, *command):
+    """Run the one command that keyfile allows on a Pi and return its output."""
+    seen = read_json(SEEN / f"{s}.json")
     if not seen or not re.fullmatch(r"[\d.]{7,15}", seen["ip"]):
         die(f"no address known for {s}")
     # Host keys change with every install, and nothing secret is sent.
@@ -414,16 +416,140 @@ def start(s):
         "ConnectTimeout=8",
         "LogLevel=ERROR",
     )
-    command = ["ssh", "-i", str(KEYFILE), "-p", os.environ.get("NB_SSH_PORT", "22"), *(f"-o{x}" for x in options), f"root@{seen['ip']}"]
-    # A failure shows up as missing output, and the reboot itself can end ssh with an error.
-    r = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=100, check=False)
-    out = (r.stdout + r.stderr).strip()
+    line = [
+        "ssh",
+        "-i",
+        str(keyfile),
+        "-p",
+        os.environ.get("NB_SSH_PORT", "22"),
+        *(f"-o{x}" for x in options),
+        f"root@{seen['ip']}",
+        *command,
+    ]
+    # A failure shows up as missing output, and a reboot can end ssh with an error.
+    r = subprocess.run(line, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=100, check=False)
+    return seen["ip"], (r.stdout + r.stderr).strip()
+
+
+def start(s):
+    job = read_json(JOBS / f"{s}.json")
+    if not job or not job["armed"]:
+        die(f"{s} isn't armed")
+    if not job.get("remote"):
+        die(f"{s} wasn't installed with remote start on, so this server can't reach it. Use the /go command on the Pi this time")
+    ip, out = ssh(KEYFILE, s)
     if "rebooting into" not in out:
-        die(f"{s} at {seen['ip']} didn't restart: {out.splitlines()[-1] if out else 'no answer'}")
+        die(f"{s} at {ip} didn't restart: {out.splitlines()[-1] if out else 'no answer'}")
     job = read_json(JOBS / f"{s}.json")
     if job["armed"] and job["state"] == "armed":
         write_json(JOBS / f"{s}.json", {**job, "detail": "restarting", "time": now()})
     print(f"{s} is restarting into the installer")
+
+
+# Optional: lets this server run wlanpi-update on installed Pis. It has its own
+# key, so turning it on doesn't widen what the remote start key can do.
+UPGRADE_KEY = DATA / "ssh" / "upgrade_ed25519"
+UPGRADE_LIMIT = 3600  # seconds before an upgrade that never reported back can be tried again
+
+# Installed on the Pi. The upgrade runs as its own systemd unit, so losing the
+# network halfway can't interrupt dpkg. wlanpi-update asks one question.
+UPGRADE = """#!/bin/sh
+# Runs wlanpi-update for the netboot server and reports the result to it.
+if [ "$1" = run ]; then
+    SERIAL=$(tr -d '\\0' < /proc/device-tree/serial-number | tail -c 8)
+    CONF=/etc/apt/apt.conf.d/99netboot-upgrade
+    LOG=$(mktemp)
+    trap 'rm -f "$LOG" "$LOG.out" "$CONF"' EXIT
+    # Nobody is there to answer, so keep config files that were changed on this Pi.
+    echo 'DPkg::Options {"--force-confdef";"--force-confold";}; DPkg::Lock::Timeout "300";' > "$CONF"
+    echo y | wlanpi-update -u > "$LOG" 2>&1
+    { echo "$2 $?"; tail -c 500000 "$LOG"; } > "$LOG.out"
+    curl -fsS -m 30 --retry 20 --retry-delay 15 --retry-all-errors -o /dev/null --data-binary "@$LOG.out" "http://@S@/upgrade/$SERIAL"
+    exit
+fi
+case "$SSH_ORIGINAL_COMMAND" in "" | *[!0-9a-f]*) echo "bad request"; exit 1 ;; esac
+command -v wlanpi-update > /dev/null || { echo "wlanpi-update isn't on this Pi"; exit 1; }
+systemd-run --quiet --collect --unit=netboot-upgrade /usr/local/sbin/netboot-upgrade run "$SSH_ORIGINAL_COMMAND" || exit 1
+echo "upgrade started"
+"""
+
+
+def remote_upgrade_on():
+    return (CUSTOM / "remote-upgrade").exists() and UPGRADE_KEY.exists()
+
+
+def set_remote_upgrade(on):
+    if on:
+        make_key(UPGRADE_KEY, "netboot-upgrade")
+        (CUSTOM / "remote-upgrade").touch()
+    else:
+        (CUSTOM / "remote-upgrade").unlink(missing_ok=True)
+
+
+def remote_upgrade_script():
+    pub = UPGRADE_KEY.with_suffix(".pub").read_text().strip()
+    return f"""cat > /usr/local/sbin/netboot-upgrade <<'END-OF-NETBOOT-UPGRADE'
+{UPGRADE.replace("@S@", f"{SERVER}:{PORT}")}END-OF-NETBOOT-UPGRADE
+chmod 755 /usr/local/sbin/netboot-upgrade
+install -d -m 700 /root/.ssh
+touch /root/.ssh/authorized_keys
+sed -i '/netboot-upgrade/d' /root/.ssh/authorized_keys
+echo 'command="/usr/local/sbin/netboot-upgrade",restrict {pub}' >> /root/.ssh/authorized_keys
+chmod 600 /root/.ssh/authorized_keys
+"""
+
+
+def allow_upgrade_script():
+    """For a Pi that was installed before remote upgrade was turned on."""
+    return f"""#!/bin/sh
+# Usage on the Pi: curl -s http://{SERVER}:{PORT}/allow-upgrade | sudo sh
+set -e
+S=http://{SERVER}:{PORT}
+[ "$(id -u)" = 0 ] || {{ echo "run with sudo"; exit 1; }}
+SERIAL=$(tr -d '\\0' < /proc/device-tree/serial-number | tail -c 8)
+{remote_upgrade_script()}curl -fsS -m 10 -o /dev/null "$S/add/$SERIAL/$(hostname)"
+curl -fsS -m 10 -o /dev/null "$S/upgrade-ready/$SERIAL"
+echo "the netboot server can now upgrade this Pi"
+"""
+
+
+def upgrade_state(s):
+    u = read_json(UPGRADES / f"{s}.json", {})
+    if u.get("state") == "running" and time.time() - u["started"] > UPGRADE_LIMIT:
+        u.update(state="error", detail="the Pi never reported back")
+    return u
+
+
+def upgrade(s):
+    u, job = upgrade_state(s), read_json(JOBS / f"{s}.json")
+    if job and job["armed"]:
+        die(f"{s} is armed for a reinstall. Disarm it first")
+    if not u.get("ready"):
+        die(f"{s} doesn't let this server upgrade it yet. Turn on remote upgrade, then run the /allow-upgrade command on the Pi")
+    if u.get("state") == "running":
+        die(f"{s} is already upgrading")
+    # Saved first, because the Pi may report back before ssh returns.
+    u = {"ready": True, "id": secrets.token_hex(6), "state": "running", "detail": "", "started": int(time.time()), "time": now()}
+    write_json(UPGRADES / f"{s}.json", u)
+    try:
+        ip, out = ssh(UPGRADE_KEY, s, u["id"])
+        if "upgrade started" not in out:
+            die(f"{s} at {ip} didn't start the upgrade: {out.splitlines()[-1] if out else 'no answer'}")
+    except (SystemExit, subprocess.SubprocessError) as e:
+        write_json(UPGRADES / f"{s}.json", {**u, "state": "error", "detail": "couldn't start it on the Pi", "time": now()})
+        if isinstance(e, SystemExit):
+            raise
+        die(f"{s} didn't answer in time")
+    print(f"{s} is upgrading its WLAN Pi packages")
+
+
+def upgrade_result(code, log):
+    """wlanpi-update exits 0 even when apt fails, so its output decides."""
+    errors = re.findall(r"^(?:E|Error): (.+)$", log, re.MULTILINE)
+    if code != "0" or errors:
+        return "error", errors[0][:200] if errors else f"wlanpi-update stopped with exit code {code}"
+    n = len(re.findall(r"^Setting up ", log, re.MULTILINE))
+    return "done", f"{n} package{'' if n == 1 else 's'} upgraded" if n else "already up to date"
 
 
 def custom_files():
@@ -460,6 +586,8 @@ def custom_tar():
         script = f"echo 'wlanpi:{h}' | chpasswd -e\n".encode() if h else b""
         if remote_start_on():
             script += remote_start_script().encode()
+        if remote_upgrade_on():
+            script += remote_upgrade_script().encode()
         if (CUSTOM / "customize.sh").is_file():
             script += (CUSTOM / "customize.sh").read_bytes()
         if script:
@@ -482,6 +610,7 @@ def describe_custom():
         print(f"  {f}")
     print(f"customize.sh: {'yes' if (CUSTOM / 'customize.sh').is_file() else 'no'}")
     print(f"remote start: {'on' if remote_start_on() else 'off'}")
+    print(f"remote upgrade: {'on' if remote_upgrade_on() else 'off'}")
 
 
 def key_name(k):
@@ -674,6 +803,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, f"{host} ({parts[1]}) is in the netboot list\n")
         if parts == ["blank"]:
             return self.reply(200, BLANK.replace("@S@", f"{SERVER}:{PORT}"))
+        if parts == ["allow-upgrade"] and remote_upgrade_on():
+            return self.reply(200, allow_upgrade_script())
+        if len(parts) == 2 and parts[0] == "upgrade-ready" and SERIAL.fullmatch(parts[1]) and remote_upgrade_on():
+            if not (SEEN / f"{parts[1]}.json").exists():
+                return self.reply(409, "unknown Pi\n")
+            write_json(UPGRADES / f"{parts[1]}.json", {**read_json(UPGRADES / f"{parts[1]}.json", {}), "ready": True})
+            return self.reply(200, "ok\n")
         if len(parts) == 2 and parts[0] == "job" and SERIAL.fullmatch(parts[1]):
             saw(parts[1], self.client_address[0])
             job = read_json(JOBS / f"{parts[1]}.json")
@@ -692,6 +828,7 @@ class Handler(BaseHTTPRequestHandler):
                 job = read_json(JOBS / f"{parts[1]}.json")
                 if job and job["armed"]:
                     write_json(JOBS / f"{parts[1]}.json", {**job, "remote": remote_start_on()})
+                    write_json(UPGRADES / f"{parts[1]}.json", {"ready": remote_upgrade_on()})
                 return self.reply(200, tar, "application/x-tar")
             except (ValueError, OSError) as e:
                 print(f"custom files: {e}", flush=True)
@@ -720,6 +857,18 @@ class Handler(BaseHTTPRequestHandler):
         if parts[0] == "log":
             (DATA / "logs").mkdir(parents=True, exist_ok=True)
             (DATA / "logs" / f"{s}.log").write_bytes(body)
+            return self.reply(200, "ok\n")
+        if parts[0] == "upgrade":
+            head, _, log = body.decode("utf-8", "replace").partition("\n")
+            token, _, code = head.partition(" ")
+            u = read_json(UPGRADES / f"{s}.json", {})
+            if u.get("state") != "running" or token != u["id"]:
+                return self.reply(409, "unknown upgrade\n")
+            (DATA / "logs").mkdir(parents=True, exist_ok=True)
+            (DATA / "logs" / f"{s}.upgrade.log").write_text(log)
+            result, detail = upgrade_result(code, log)
+            write_json(UPGRADES / f"{s}.json", {**u, "state": result, "detail": detail, "time": now()})
+            saw(s, self.client_address[0])
             return self.reply(200, "ok\n")
         if parts[0] == "report":
             try:
@@ -765,6 +914,10 @@ def main():
     a.add_argument("serial", nargs="+")
     a = sub.add_parser("remote-start", help="let this server restart Pis it installs from now on")
     a.add_argument("setting", choices=["on", "off"])
+    a = sub.add_parser("upgrade", help="run wlanpi-update on installed Pis (needs remote upgrade)")
+    a.add_argument("serial", nargs="+", help="serials, or 'all' for every Pi that allows it")
+    a = sub.add_parser("remote-upgrade", help="let this server upgrade Pis it installs from now on")
+    a.add_argument("setting", choices=["on", "off"])
     a = sub.add_parser("disarm")
     a.add_argument("serial", nargs="+", help="serials, or 'all'")
     sub.add_parser("status", help="show each Pi's progress")
@@ -773,12 +926,13 @@ def main():
     sub.add_parser("custom", help="show the SSH keys and files every install will get")
     a = sub.add_parser("log", help="show customize.sh output from a Pi")
     a.add_argument("serial")
+    a.add_argument("--upgrade", action="store_true", help="show the last upgrade's output instead")
     a = sub.add_parser("build-installer", help="rebuild the installer from an image")
     a.add_argument("image", nargs="?")
     o = p.parse_args()
 
     if o.cmd == "serve":
-        for d in (IMAGES, JOBS, REPORTS, SEEN, TFTP):
+        for d in (IMAGES, JOBS, REPORTS, SEEN, TFTP, UPGRADES):
             d.mkdir(parents=True, exist_ok=True)
         if default_image():
             ensure_installer(default_image())
@@ -844,6 +998,22 @@ def main():
     elif o.cmd == "remote-start":
         set_remote_start(o.setting == "on")
         print(f"remote start is {o.setting} for the next installs")
+    elif o.cmd == "upgrade":
+        if o.serial == ["all"]:
+            o.serial = [f.stem for f in sorted(UPGRADES.glob("*.json")) if read_json(f).get("ready")] or die("no Pi allows upgrades yet")
+        failed = []
+        for s in map(serial, o.serial):
+            try:
+                upgrade(s)
+            except SystemExit as e:
+                failed.append(str(e))
+        if failed:
+            sys.exit("\n".join(failed))
+    elif o.cmd == "remote-upgrade":
+        set_remote_upgrade(o.setting == "on")
+        print(f"remote upgrade is {o.setting} for the next installs")
+        if o.setting == "on":
+            print(f"To allow it on a Pi that's already installed, run there: curl -s http://{SERVER}:{PORT}/allow-upgrade | sudo sh")
     elif o.cmd == "seen":
         read_tftp_log()
         table(
@@ -860,7 +1030,7 @@ def main():
             die(e)
         print("saved for the next installs")
     elif o.cmd == "log":
-        f = DATA / "logs" / f"{serial(o.serial)}.log"
+        f = DATA / "logs" / f"{serial(o.serial)}{'.upgrade' if o.upgrade else ''}.log"
         print(f.read_text(errors="replace") if f.exists() else "no log")
     elif o.cmd == "build-installer":
         image = o.image or default_image() or die("no image yet. Run: ./netboot add latest")

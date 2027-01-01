@@ -65,6 +65,13 @@ TOOLS = [
         write=True,
         destructive=True,
     ),
+    tool(
+        "upgrade_pi",
+        "Run wlanpi-update on an installed Pi, which upgrades its WLAN Pi packages and keeps its data. Works only if the Pi allows it (`upgrade.ready` in netboot_status). Returns at once; poll netboot_status for `upgrade.state`.",
+        {"serial": SERIAL},
+        ["serial"],
+        write=True,
+    ),
 ]
 WRITES = {t["name"] for t in TOOLS if not t["annotations"]["readOnlyHint"]}
 
@@ -95,6 +102,7 @@ def call(name, a, web):
                 "files": c["files"],
                 "script": bool(c["script"]),
                 "remote_start": c["remote"],
+                "remote_upgrade": c["upgrade"],
                 "problem": c["problem"],
             },
             "task": {**t, "lines": t["lines"][-5:]},
@@ -134,6 +142,9 @@ def call(name, a, web):
     if name == "start_install":
         web.action("start", a)
         return {**result(), "next": "poll netboot_status; writing starts within a few minutes"}
+    if name == "upgrade_pi":
+        web.action("upgrade", a)
+        return {**result(), "next": "poll netboot_status until upgrade.state is done or error"}
 
 
 def check(t, a):
