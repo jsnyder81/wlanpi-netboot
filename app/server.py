@@ -469,6 +469,8 @@ if [ "$1" = run ]; then
 fi
 case "$SSH_ORIGINAL_COMMAND" in "" | *[!0-9a-f]*) echo "bad request"; exit 1 ;; esac
 command -v wlanpi-update > /dev/null || { echo "wlanpi-update isn't on this Pi"; exit 1; }
+# Without this check, wlanpi-update says "up-to-date" when its own sudo is refused.
+sudo -n true 2> /dev/null || { echo "sudo asks for a password on this Pi, even for root"; exit 1; }
 systemd-run --quiet --collect --unit=netboot-upgrade /usr/local/sbin/netboot-upgrade run "$SSH_ORIGINAL_COMMAND" || exit 1
 echo "upgrade started"
 """

@@ -203,3 +203,14 @@ def test_a_reinstall_resets_upgrade_permission(image, serve):
     server.arm([PI], None, None)
     assert fetch(f"{url}/custom/{PI}")[0] == 200
     assert not server.upgrade_state(PI)["ready"]
+
+
+@pytest.mark.parametrize("sudo_exit, want", [(1, "sudo asks for a password"), (0, "upgrade started")])
+def test_upgrade_does_not_start_if_sudo_would_ask_for_a_password(tmp_path, sudo_exit, want):
+    for name, code in (("sudo", sudo_exit), ("wlanpi-update", 0), ("systemd-run", 0)):
+        (tmp_path / name).write_text(f'#!/bin/sh\necho ran >> "{tmp_path}/{name}.ran"\nexit {code}\n')
+        (tmp_path / name).chmod(0o755)
+    env = {"PATH": f"{tmp_path}:/usr/bin:/bin", "SSH_ORIGINAL_COMMAND": "ab12"}
+    r = subprocess.run(["sh", "-c", server.UPGRADE], env=env, text=True, capture_output=True, timeout=10)
+    assert want in r.stdout
+    assert (tmp_path / "systemd-run.ran").exists() == (sudo_exit == 0)
