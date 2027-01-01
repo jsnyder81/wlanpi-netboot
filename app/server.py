@@ -458,19 +458,23 @@ UPGRADE = """#!/bin/sh
 if [ "$1" = run ]; then
     SERIAL=$(tr -d '\\0' < /proc/device-tree/serial-number | tail -c 8)
     CONF=/etc/apt/apt.conf.d/99netboot-upgrade
-    LOG=$(mktemp)
-    trap 'rm -f "$LOG" "$LOG.out" "$CONF"' EXIT
-    # Nobody is there to answer, so keep config files that were changed on this Pi.
-    echo 'DPkg::Options {"--force-confdef";"--force-confold";}; DPkg::Lock::Timeout "300";' > "$CONF"
-    echo y | wlanpi-update -u > "$LOG" 2>&1
-    { echo "$2 $?"; tail -c 500000 "$LOG"; } > "$LOG.out"
-    curl -fsS -m 30 --retry 20 --retry-delay 15 --retry-all-errors -o /dev/null --data-binary "@$LOG.out" "http://@S@/upgrade/$SERIAL"
+    D=$(mktemp -d)
+    trap 'rm -rf "$D" "$CONF"' EXIT
+    # Nobody is there to answer. Packages get their default answers, and config
+    # files that were changed on this Pi stay. Without a pty, a package script
+    # that insists on a terminal fails instead of waiting forever.
+    echo 'DPkg::Options {"--force-confdef";"--force-confold";}; DPkg::Use-Pty "0"; DPkg::Lock::Timeout "300";' > "$CONF"
+    export DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none
+    # wlanpi-update calls sudo, which would drop those two. This is root already.
+    printf '#!/bin/sh\\nexec "$@"\\n' > "$D/sudo"
+    chmod 755 "$D/sudo"
+    echo y | PATH="$D:$PATH" wlanpi-update -u > "$D/log" 2>&1
+    { echo "$2 $?"; tail -c 500000 "$D/log"; } > "$D/out"
+    curl -fsS -m 30 --retry 20 --retry-delay 15 --retry-all-errors -o /dev/null --data-binary "@$D/out" "http://@S@/upgrade/$SERIAL"
     exit
 fi
 case "$SSH_ORIGINAL_COMMAND" in "" | *[!0-9a-f]*) echo "bad request"; exit 1 ;; esac
 command -v wlanpi-update > /dev/null || { echo "wlanpi-update isn't on this Pi"; exit 1; }
-# Without this check, wlanpi-update says "up-to-date" when its own sudo is refused.
-sudo -n true 2> /dev/null || { echo "sudo asks for a password on this Pi, even for root"; exit 1; }
 systemd-run --quiet --collect --unit=netboot-upgrade /usr/local/sbin/netboot-upgrade run "$SSH_ORIGINAL_COMMAND" || exit 1
 echo "upgrade started"
 """

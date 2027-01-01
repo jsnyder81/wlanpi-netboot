@@ -205,12 +205,22 @@ def test_a_reinstall_resets_upgrade_permission(image, serve):
     assert not server.upgrade_state(PI)["ready"]
 
 
-@pytest.mark.parametrize("sudo_exit, want", [(1, "sudo asks for a password"), (0, "upgrade started")])
-def test_upgrade_does_not_start_if_sudo_would_ask_for_a_password(tmp_path, sudo_exit, want):
-    for name, code in (("sudo", sudo_exit), ("wlanpi-update", 0), ("systemd-run", 0)):
-        (tmp_path / name).write_text(f'#!/bin/sh\necho ran >> "{tmp_path}/{name}.ran"\nexit {code}\n')
+def test_upgrade_never_waits_for_an_answer(tmp_path):
+    """Packages must see the noninteractive settings, which a real sudo would drop."""
+    fake = {
+        "sudo": "echo real sudo was used",
+        "wlanpi-update": 'read a; sudo sh -c "echo answer=$a \\$DEBIAN_FRONTEND \\$APT_LISTCHANGES_FRONTEND"; cat "$CONF"',
+        "curl": 'for a; do case "$a" in @*) cat "${a#@}" ;; esac; done',
+    }
+    for name, text in fake.items():
+        (tmp_path / name).write_text(f"#!/bin/sh\n{text}\n")
         (tmp_path / name).chmod(0o755)
-    env = {"PATH": f"{tmp_path}:/usr/bin:/bin", "SSH_ORIGINAL_COMMAND": "ab12"}
-    r = subprocess.run(["sh", "-c", server.UPGRADE], env=env, text=True, capture_output=True, timeout=10, check=False)
-    assert want in r.stdout
-    assert (tmp_path / "systemd-run.ran").exists() == (sudo_exit == 0)
+    conf = tmp_path / "apt.conf"
+    script = server.UPGRADE.replace("/etc/apt/apt.conf.d/99netboot-upgrade", str(conf)).replace(
+        "/proc/device-tree/serial-number", "/dev/null"
+    )
+    env = {"PATH": f"{tmp_path}:/usr/bin:/bin", "CONF": str(conf)}
+    r = subprocess.run(["sh", "-c", script, "x", "run", "ab12"], env=env, text=True, capture_output=True, timeout=10, check=False)
+    assert r.stdout.startswith("ab12 0\nanswer=y noninteractive none\n"), r
+    assert 'DPkg::Use-Pty "0"' in r.stdout and "--force-confold" in r.stdout
+    assert not conf.exists()
