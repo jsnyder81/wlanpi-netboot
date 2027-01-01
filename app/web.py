@@ -119,6 +119,10 @@ def state():
             pis[f.stem]["log"] = (nb.DATA / "logs" / f"{f.stem}.log").exists()
     for s in names:
         pis.setdefault(s, {})
+    for s, p in pis.items():
+        u = nb.upgrade_state(s)
+        p["upgrade"] = {"ready": u.get("ready", False), **{k: u.get(k, "") for k in ("state", "detail", "time")}}
+        p["upgrade"]["log"] = (nb.DATA / "logs" / f"{s}.upgrade.log").exists()
     default = nb.default_image()
     script = nb.CUSTOM / "customize.sh"
     problem = ""
@@ -159,6 +163,7 @@ def state():
             "script": script.read_text() if script.is_file() else "",
             "problem": problem,
             "remote": nb.remote_start_on(),
+            "upgrade": nb.remote_upgrade_on(),
         },
         "task": TASK,
     }
@@ -215,6 +220,8 @@ def arm_many(b):
         # Arming again replaces the job, which would cut off an install under way.
         if armed := [p["name"] or p["serial"] for p in pis if p.get("armed")]:
             raise Problem(f"Already armed: {', '.join(armed)}. Nothing was changed")
+        if busy := [p["name"] or p["serial"] for p in pis if p["upgrade"]["state"] == "running"]:
+            raise Problem(f"Upgrading now: {', '.join(busy)}. Nothing was changed")
         return each(pis, lambda s: arm_one(s, image))
 
 
@@ -281,12 +288,16 @@ def action(what, b):
             names = nb.read_json(NAMES, {})
             names.pop(s, None)
             nb.write_json(NAMES, names)
-        for d in (nb.JOBS, nb.SEEN):
+        for d in (nb.JOBS, nb.SEEN, nb.UPGRADES):
             (d / f"{s}.json").unlink(missing_ok=True)
     elif what == "start":
         run("start", need(b, "serial", nb.SERIAL))
     elif what == "remote-start":
         nb.set_remote_start(b.get("on") is True)
+    elif what == "upgrade":
+        run("upgrade", need(b, "serial", nb.SERIAL))
+    elif what == "remote-upgrade":
+        nb.set_remote_upgrade(b.get("on") is True)
     elif what in ("keys", "script", "password"):
         text = b.get("text")
         if not isinstance(text, str):
@@ -356,7 +367,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, state())
             if self.path == "/api/releases":
                 return self.reply(200, releases())
-            m = re.fullmatch(r"/api/log/([0-9a-f]{8})", self.path)
+            m = re.fullmatch(r"/api/log/([0-9a-f]{8}(\.upgrade)?)", self.path)
             f = m and nb.DATA / "logs" / f"{m[1]}.log"
             if f and f.exists():
                 return self.reply(200, f.read_bytes(), "text/plain; charset=utf-8")

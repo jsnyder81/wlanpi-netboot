@@ -86,6 +86,16 @@ def test_a_name_you_set_wins_over_the_hostname(url, image):
     assert web.state()["pis"][0]["name"] == "bench-1"
 
 
+def test_upgrade_from_the_page_needs_permission_on_the_pi(url):
+    server.saw(PI, "192.0.2.50")
+    assert web.state()["pis"][0]["upgrade"]["ready"] is False
+    status, body = send(url + "/api/upgrade", PAGE, {"serial": PI})
+    assert status == 400 and b"allow-upgrade" in body
+    assert send(url + "/api/remote-upgrade", PAGE, {"on": True})[0] == 200
+    assert web.state()["custom"]["upgrade"]
+    assert "MCP_ALLOW_WRITE" in tool(url, "upgrade_pi", serial=PI)["error"]
+
+
 OTHER = "aaaaaaaa"
 
 
@@ -121,6 +131,15 @@ def test_arming_several_leaves_an_install_under_way_alone(url, image):
     assert job(PI) == before and job(OTHER) is None
     results = json.loads(send(url + "/api/start-many", PAGE, {"serials": [PI]})[1])["results"]
     assert "already being installed" in results[0]["error"]
+
+
+def test_arming_several_waits_for_an_upgrade(url, image):
+    for s in (PI, OTHER):
+        server.saw(s, "192.0.2.50")
+    server.write_json(server.UPGRADES / f"{PI}.json", {"ready": True, "state": "running", "started": int(web.time.time())})
+    status, body = send(url + "/api/arm-many", PAGE, {"serials": [OTHER, PI], "image": "test"})
+    assert status == 400 and b"Upgrading now" in body
+    assert job(PI) is None and job(OTHER) is None
 
 
 def test_starting_several_reports_each_pi(url, image, tmp_path, monkeypatch):

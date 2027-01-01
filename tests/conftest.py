@@ -53,7 +53,7 @@ def clean():
     for d in ("data", "custom", "drop"):
         shutil.rmtree(TMP / d, ignore_errors=True)
         (TMP / d).mkdir()
-    for d in (server.IMAGES, server.JOBS, server.SEEN, server.REPORTS, server.TFTP):
+    for d in (server.IMAGES, server.JOBS, server.SEEN, server.REPORTS, server.TFTP, server.UPGRADES):
         d.mkdir(parents=True)
 
 
